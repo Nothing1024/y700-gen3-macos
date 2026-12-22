@@ -1,0 +1,27 @@
+# Copy this file to `local.toml` and adjust paths to match your local UniXNU workspace layout.
+# `local.toml` is gitignored.
+
+[[source]]
+name = "sm8650"
+kind = "soc"
+local = "../refs/UniXNU-sm8650-common"
+
+[[source]]
+name = "edk2"
+kind = "refer"
+local = "../mu-silicium/Mu_Basecore"
+
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+local = "../refs/ShengUfs"
+
+[[source]]
+name = "Ath12kWifi"
+kind = "driver"
+local = "../refs/Ath12kWifi"
+
+[[source]]
+name = "QcaBluetooth"
+kind = "driver"
+local = "../refs/QcaBluetooth"

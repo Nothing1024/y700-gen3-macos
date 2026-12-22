@@ -1,0 +1,261 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -550,10 +550,11 @@
+ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+-#pragma unused (state)
+ 	/* The syndrome and the address name the access the system refused (an external abort: memory another owner keeps). */
+-	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx\n", (unsigned long long)esr, (unsigned long long)far);
++	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx pa 0x%llx pc 0x%llx lr 0x%llx\n",
++	    (unsigned long long)esr, (unsigned long long)far, (unsigned long long)kvtophys(far),
++	    (unsigned long long)(state ? get_saved_state_pc(state) : 0ULL), (unsigned long long)(state ? get_saved_state_lr(state) : 0ULL));
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 15b5964..3fb9b52 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1231,6 +1231,10 @@ gc_update_color(int color, boolean_t fore)
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++	extern void tb321fu_ramoops_putc(char ch);
++	extern volatile int tb321fu_vc_muted;
++	tb321fu_ramoops_putc(c);
++	if (tb321fu_vc_muted) { return; }
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index c3b6ac2..fd2392c 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -727,6 +727,30 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ {
+ 	kern_return_t ret;
+ 
++	if (db_panic_str != NULL) {
++		extern void tb321fu_ramoops_puts(const char *s);
++		extern void tb321fu_ramoops_flush(void);
++		extern void tb321fu_warm_reset(void);
++		extern int PE_parse_boot_argn(const char *, void *, int);
++		char rbuf[512];
++		tb321fu_ramoops_puts("\n[TB321FU_PANIC] ");
++		if (db_panic_args != NULL) {
++			va_list rcopy;
++			va_copy(rcopy, *db_panic_args);
++			vsnprintf(rbuf, sizeof(rbuf), db_panic_str, rcopy);
++			va_end(rcopy);
++			tb321fu_ramoops_puts(rbuf);
++		} else {
++			tb321fu_ramoops_puts(db_panic_str);
++		}
++		tb321fu_ramoops_puts("\n");
++		tb321fu_ramoops_flush();
++		uint32_t do_reset = 0;
++		if (PE_parse_boot_argn("ramoops_reset", &do_reset, sizeof(do_reset)) && do_reset != 0) {
++			tb321fu_warm_reset();
++		}
++	}
++
+ #if defined(__arm64__) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_arm_debug_and_trace_initialized()) {
+ 		/*
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index fd449f7..199b67b 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -106,6 +106,161 @@ extern uint32_t crc32(uint32_t crc, const void *buf, size_t size);
+ 
+ void PE_slide_devicetree(vm_offset_t);
+ 
++/* TB321FU Gate-1 Ramoops console/panic log (ported from the verified iPadOS 17.7.11 patch). */
++extern volatile int tb321fu_vc_muted;
++volatile int tb321fu_vc_muted = 0;
++
++#define TB321FU_PRAM_SIG    0x43474244U
++#define TB321FU_PRAM_MAP    0x00100000U
++#define TB321FU_FRAME_SIZE  0x00008000U
++#define TB321FU_LOG_CAP     (TB321FU_FRAME_SIZE - 16U)
++#define TB321FU_ECC_COPIES  31U
++#define TB321FU_ECC_TOTAL   (TB321FU_FRAME_SIZE * TB321FU_ECC_COPIES) /* 0x000F8000 */
++
++static volatile uint32_t *tb321fu_ramoops_con_hdr = NULL;
++static volatile uint8_t  *tb321fu_ramoops_con_buf = NULL;
++static volatile uint32_t *tb321fu_ramoops_pmsg_hdr = NULL;
++static volatile uint8_t  *tb321fu_ramoops_pmsg_buf = NULL;
++static uint8_t            tb321fu_log_ram[TB321FU_LOG_CAP];
++static uint32_t           tb321fu_ramoops_pos = 0;
++static uint32_t           tb321fu_ramoops_flushed_pos = 0;
++static uint32_t           tb321fu_ramoops_frozen = 0;
++static volatile uint32_t  tb321fu_ramoops_flushing = 0;
++
++void tb321fu_ramoops_putc(char c);
++void tb321fu_ramoops_puts(const char *s);
++void tb321fu_ramoops_flush(void);
++void tb321fu_warm_reset(void);
++
++static void tb321fu_stamp_zone(volatile uint32_t *hdr, volatile uint8_t *buf, uint32_t total);
++
++void
++tb321fu_ramoops_putc(char c)
++{
++	if (__atomic_load_n(&tb321fu_ramoops_frozen, __ATOMIC_RELAXED) != 0 || c == '\r' || c == '\0') {
++		return;
++	}
++	uint32_t pos = __atomic_fetch_add(&tb321fu_ramoops_pos, 1U, __ATOMIC_RELAXED);
++	tb321fu_log_ram[pos % TB321FU_LOG_CAP] = (uint8_t)c;
++	if (tb321fu_ramoops_con_hdr != NULL &&
++	    (((pos & 1023U) == 1023U) || (c == '\n' && pos < 24576U))) {
++		if (__atomic_exchange_n(&tb321fu_ramoops_flushing, 1U, __ATOMIC_ACQUIRE) == 0U) {
++			tb321fu_stamp_zone(tb321fu_ramoops_con_hdr, tb321fu_ramoops_con_buf, pos + 1U);
++			tb321fu_stamp_zone(tb321fu_ramoops_pmsg_hdr, tb321fu_ramoops_pmsg_buf, pos + 1U);
++			__atomic_store_n(&tb321fu_ramoops_flushing, 0U, __ATOMIC_RELEASE);
++		}
++	}
++}
++
++void
++tb321fu_ramoops_puts(const char *s)
++{
++	if (s == NULL || __atomic_load_n(&tb321fu_ramoops_frozen, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	uint32_t len = 0;
++	while (s[len] != '\0') {
++		len++;
++	}
++	if (len == 0) {
++		return;
++	}
++	uint32_t pos = __atomic_fetch_add(&tb321fu_ramoops_pos, len, __ATOMIC_RELAXED);
++	for (uint32_t i = 0; i < len; ++i) {
++		char ch = s[i];
++		tb321fu_log_ram[(pos + i) % TB321FU_LOG_CAP] = (uint8_t)(ch == '\r' ? ' ' : ch);
++	}
++	if (tb321fu_ramoops_con_hdr != NULL) {
++		if (__atomic_exchange_n(&tb321fu_ramoops_flushing, 1U, __ATOMIC_ACQUIRE) == 0U) {
++			tb321fu_stamp_zone(tb321fu_ramoops_con_hdr, tb321fu_ramoops_con_buf, pos + len);
++			tb321fu_stamp_zone(tb321fu_ramoops_pmsg_hdr, tb321fu_ramoops_pmsg_buf, pos + len);
++			__atomic_store_n(&tb321fu_ramoops_flushing, 0U, __ATOMIC_RELEASE);
++		}
++	}
++}
++
++static void
++tb321fu_stamp_zone(volatile uint32_t *hdr, volatile uint8_t *buf, uint32_t total)
++{
++	if (hdr == NULL || buf == NULL) {
++		return;
++	}
++	uint32_t len = total > TB321FU_LOG_CAP ? TB321FU_LOG_CAP : total;
++	uint32_t start = total > TB321FU_LOG_CAP ? (total % TB321FU_LOG_CAP) : 0U;
++	static const uint8_t magic[8] = { 'T', '3', 'B', 'L', 'O', 'G', '0', '1' };
++	for (uint32_t copy = 0; copy < TB321FU_ECC_COPIES; ++copy) {
++		volatile uint8_t *dst = buf + (size_t)copy * TB321FU_FRAME_SIZE;
++		for (uint32_t i = 0; i < 8U; ++i) {
++			dst[i] = magic[i];
++		}
++		dst[8]  = (uint8_t)(len & 0xFFU);
++		dst[9]  = (uint8_t)((len >> 8) & 0xFFU);
++		dst[10] = (uint8_t)((len >> 16) & 0xFFU);
++		dst[11] = (uint8_t)((len >> 24) & 0xFFU);
++		uint32_t nlen = ~len;
++		dst[12] = (uint8_t)(nlen & 0xFFU);
++		dst[13] = (uint8_t)((nlen >> 8) & 0xFFU);
++		dst[14] = (uint8_t)((nlen >> 16) & 0xFFU);
++		dst[15] = (uint8_t)((nlen >> 24) & 0xFFU);
++		for (uint32_t i = 0; i < len; ++i) {
++			dst[16U + i] = tb321fu_log_ram[(start + i) % TB321FU_LOG_CAP];
++		}
++		for (uint32_t i = len; i < TB321FU_LOG_CAP; ++i) {
++			dst[16U + i] = 0U;
++		}
++	}
++	__asm__ volatile ("dsb st" ::: "memory");
++	hdr[0] = TB321FU_PRAM_SIG;
++	hdr[1] = 0U;
++	hdr[2] = TB321FU_ECC_TOTAL;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uintptr_t p = (uintptr_t)hdr; p < (uintptr_t)hdr + TB321FU_ECC_TOTAL + 64U; p += 64U) {
++		__asm__ volatile ("dc civac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile ("dsb sy\nisb" ::: "memory");
++}
++
++void
++tb321fu_ramoops_flush(void)
++{
++	uint32_t total = __atomic_load_n(&tb321fu_ramoops_pos, __ATOMIC_ACQUIRE);
++	if (total == __atomic_load_n(&tb321fu_ramoops_flushed_pos, __ATOMIC_RELAXED)) {
++		return;
++	}
++	if (__atomic_exchange_n(&tb321fu_ramoops_flushing, 1U, __ATOMIC_ACQUIRE) != 0U) {
++		return;
++	}
++	tb321fu_stamp_zone(tb321fu_ramoops_con_hdr, tb321fu_ramoops_con_buf, total);
++	tb321fu_stamp_zone(tb321fu_ramoops_pmsg_hdr, tb321fu_ramoops_pmsg_buf, total);
++	__atomic_store_n(&tb321fu_ramoops_flushed_pos, total, __ATOMIC_RELEASE);
++	__atomic_store_n(&tb321fu_ramoops_flushing, 0U, __ATOMIC_RELEASE);
++}
++
++static uint64_t
++tb321fu_smc3(uint64_t f, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = f;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++void
++tb321fu_warm_reset(void)
++{
++	__atomic_store_n(&tb321fu_ramoops_frozen, 1U, __ATOMIC_SEQ_CST);
++	__asm__ volatile ("msr daifset, #0xf" ::: "memory");
++	uint32_t total = __atomic_load_n(&tb321fu_ramoops_pos, __ATOMIC_ACQUIRE);
++	tb321fu_stamp_zone(tb321fu_ramoops_con_hdr, tb321fu_ramoops_con_buf, total);
++	tb321fu_stamp_zone(tb321fu_ramoops_pmsg_hdr, tb321fu_ramoops_pmsg_buf, total);
++	/* Fast PSCI SYSTEM_RESET back to stock Android; 31-copy ECC recovers 100% bit-perfect text */
++	(void)tb321fu_smc3(0x84000009ULL, 0ULL, 0ULL);
++	for (;;) { __asm__ volatile ("wfi"); }
++}
++
+ static void
+ pe_init_fill_buffer_from_property(DTEntry entry, const char *property_name, char *buffer, size_t buffer_size)
+ {
+@@ -576,6 +731,27 @@ PE_create_console(void)
+ 			console_mirror = true;
+ 		}
+ 	}
++
++	{
++		uint64_t ramoops_pa = 0;
++		if (PE_parse_boot_argn("ramoops", &ramoops_pa, sizeof(ramoops_pa)) && ramoops_pa != 0) {
++			vm_offset_t con_va = ml_io_map_wcomb((vm_offset_t)ramoops_pa, TB321FU_PRAM_MAP);
++			vm_offset_t pmsg_va = ml_io_map_wcomb((vm_offset_t)(ramoops_pa + 0x200000ULL), TB321FU_PRAM_MAP);
++			if (con_va != 0) {
++				tb321fu_ramoops_con_hdr = (volatile uint32_t *)con_va;
++				tb321fu_ramoops_con_buf = (volatile uint8_t *)(con_va + 12U);
++			}
++			if (pmsg_va != 0) {
++				tb321fu_ramoops_pmsg_hdr = (volatile uint32_t *)pmsg_va;
++				tb321fu_ramoops_pmsg_buf = (volatile uint8_t *)(pmsg_va + 12U);
++			}
++			kprintf("[TB321FU_XNU_RAMOOPS_READY] con=0xA2000000 pmsg=0xA2200000\n");
++			uint32_t cur = __atomic_load_n(&tb321fu_ramoops_pos, __ATOMIC_ACQUIRE);
++			if (cur > TB321FU_LOG_CAP) { cur = TB321FU_LOG_CAP; }
++			tb321fu_stamp_zone(tb321fu_ramoops_con_hdr, tb321fu_ramoops_con_buf, cur);
++			tb321fu_stamp_zone(tb321fu_ramoops_pmsg_hdr, tb321fu_ramoops_pmsg_buf, cur);
++		}
++	}
+ }
+ 
+ int

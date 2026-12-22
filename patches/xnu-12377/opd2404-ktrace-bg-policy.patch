@@ -1,0 +1,62 @@
+Disable background tailspind ktrace (100 MB kdebug + 10 ms full-system kperf
+PET sampling) on OPD2404 DEVELOPMENT kernels unless opted in via
+opd2404-ktrace-bg=1. Foreground ktrace, Instruments, sample, and spindump
+remain unaffected, and tailspind receives a clean status without spinning.
+
+--- a/bsd/kern/kern_ktrace.c
++++ b/bsd/kern/kern_ktrace.c
+@@ -69,6 +69,21 @@
+ #include <kperf/kperf.h>
+ 
+ #include <kern/host.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <pexpert/pexpert.h>
++
++static int
++opd2404_ktrace_bg_allowed(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		unsigned enabled = 0;
++		PE_parse_boot_argn("opd2404-ktrace-bg", &enabled, sizeof(enabled));
++		cached = (enabled != 0) ? 1 : 0;
++	}
++	return cached;
++}
++#endif
+ 
+ #define KTRACE_ALLOW_ENTITLEMENT "com.apple.private.ktrace-allow"
+ 
+@@ -247,6 +262,15 @@
+ {
+ 	assert(ktrace_state != KTRACE_STATE_BG);
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (!opd2404_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		ktrace_release_ownership();
++		ktrace_state = KTRACE_STATE_OFF;
++		return;
++	}
++#endif
++
+ 	os_log(OS_LOG_DEFAULT, "ktrace: promoting background tool");
+ 
+ 	/*
+@@ -418,6 +442,16 @@
+ 		return err;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (!opd2404_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		proc_t p = current_proc();
++		ktrace_bg_unique_id = proc_uniqueid(p);
++		ktrace_bg_pid = proc_pid(p);
++		return 0;
++	}
++#endif
++
+ 	/*
+ 	 * When a background tool first checks in, send a notification if ktrace
+ 	 * is available.

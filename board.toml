@@ -1,0 +1,235 @@
+schema_version = 2
+
+[board]
+name = "tb321fu"
+soc = "SM8650"
+soc_source = "sm8650"
+os_profile = "macos-27.3-26C5035r"
+description = "Lenovo Legion Y700 Gen 3 (2025 / TB321FU / kirby), SM8650P (PineappleP v2), Adreno 750v2 (0x43051401), macOS 27.3 (arm64e) port"
+kit = "tb321fu"
+
+[userdata]
+# The OS and Data images live strictly inside the 32 GiB `unixnu` partition (sda17) on LUN 0.
+# This section supplies the host image capacity. The storage driver independently hard-locks sda17.
+first_lba = 114976512
+last_lba = 123365119
+lba_bytes = 4096
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "QcomGeniSpi", "VerifiedRoot", "SoftwareAES", "QcaBluetooth", "Ath12kWifi"]
+
+[kernel]
+defconfig = "tb321fu_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/macos.config"]
+# Work around upstream soc:patches/xnu-12377/series leading UTF-8 BOM via local soc-series.txt.
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/soc-series.txt", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-tb321fu-source-storage.py",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "build-tb321fu-adreno750.py",
+  "build-tb321fu-macos27.py",
+  "build-libpthread-kernel.py",
+]
+
+[kernel.embedded_components]
+ShengUfs = "build-tb321fu-source-storage.py"
+SoftwareAES = "build-tb321fu-macos27.py"
+
+[device_tree]
+source = "device:dts/tb321fu.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# Verified on TB321FU (ZUXOS 1.5.10.184):
+#   ABL kernel PA: 0xA8000000, ABL FDT PA: 0xB7408000 (0xFA000),
+#   UEFI_FD: 0xA7100000 (3 MiB), UEFI_Stack: 0xA760D000 (256 KiB),
+#   Display_Reserved: 0xD5100000 (0x2B00000, 1600x2560 BGRA32).
+config = "tb321fu"
+dsc = "Platforms/Lenovo/tb321fuPkg/tb321fu.dsc"
+fd = "Build/tb321fuPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Lenovo",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium"
+]
+patches = [
+  "Resources/MuPatches/AsmMacroLib.patch",
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch",
+  "Resources/MuPatches/Gic-Spurious.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch"
+]
+
+[firmware.defines]
+TB321FU_BOOT_GUARD = "1"
+FD_BASE = "0xA7100000"
+FD_SIZE = "0x300000"
+FD_BLOCKS = "0x300"
+
+[bootimg]
+# Display splash / SimpleFB region from stock xbl_config_b /soc/memorymap:
+dtb_node = [
+  { path = "/reserved-memory/splash_region", props = [
+    { name = "label", type = "s", value = "cont_splash_region" },
+    { name = "reg", type = "x", value = ["0x0", "0xd5100000", "0x0", "0x2b00000"] }
+  ] }
+]
+
+[bootimg.image]
+header_version = 4
+pagesize = 4096
+kernel_compression = "gzip"
+
+[payload]
+volume = "TB321FUESP"
+size_mib = 256
+loader = "firmware"
+title = "TB321FU macOS 27.3 (26C5035r)"
+timeout = 1
+dram_size = "0x80000000"
+panic_screen = false
+
+[payload.adt]
+chip_id = "6050"
+owned_memory_size = "0x300000000"
+packed_data_ramdisk = true
+persistent_data = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+unique_chip_id = "required"
+
+[adt.product.string]
+artwork-display-gamut = "sRGB"
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 196608
+no-effaceable-storage = 1
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[package]
+unixnu = "../refs/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "tb321fu_macos_defconfig"
+
+# ---------------------------------------------------------------------------
+# macOS 27.3 (26C5035r) OS profile overrides (--os macos-27)
+# Applied after profiles/os/macos-27.3-26C5035r.toml so TB321FU overrides
+# Mac17,11 notch/rounded/PROLED hints and sets the exact 4K arm64e boot config.
+# ---------------------------------------------------------------------------
+
+[os_overrides."macos-27.3-26C5035r"]
+# Strip Mac17,11 notched/rounded/OLED display hints and PROLED subtype (1986) so WindowServer
+# keeps exact 1:1 1600x2560 viewport & touch hit-testing with zero letterbox shrink or dead edge.
+remove = [
+  "payload.skip_setup_tool",
+  "payload.skip_setup_args",
+  "adt.product.u32.partially-occluded-display",
+  "adt.product.u32.has-round-cornered-mac-display",
+  "adt.product.u32.thin-bezel",
+  "adt.product.u32.oled-display",
+  "adt.product.u32.supports-burnin-mitigation",
+  "adt.product.u32.artwork-device-subtype",
+]
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "tb321fu_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/soc-series.txt", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-tb321fu-source-storage.py", "component:RamBlock", "component:AppleKeyStoreState", "build-tb321fu-adreno750.py", "build-tb321fu-macos27.py", "build-libpthread-kernel.py"]
+embedded_components = { ShengUfs = "build-tb321fu-source-storage.py", SoftwareAES = "build-tb321fu-macos27.py" }
+
+[os_overrides."macos-27.3-26C5035r".kernel.prelink]
+roots = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleCredentialManager", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.filesystems.hfs.kext", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.security.quarantine", "com.apple.AppleSystemPolicy", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOTimeSyncFamily", "com.apple.plugin.IOgPTPPlugin", "com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore", "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore", "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IONetworkingFamily", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.driver.AppleUSBDeviceNCM", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.iokit.IOBluetoothFamily", "com.apple.driver.IOBluetoothHIDDriver", "com.apple.iokit.IO80211Family", "com.apple.iokit.EndpointSecurity", "com.apple.driver.AppleHIDKeyboard", "com.apple.driver.AppleTopCaseHIDEventDriver", "com.apple.driver.AppleInputDeviceSupport", "com.apple.iokit.IOGraphicsFamily", "com.apple.driver.driverkit.serial", "com.apple.UVCService", "com.apple.driver.AppleFDEKeyStore", "com.apple.filesystems.lifs", "com.apple.driver.FairPlayIOKit", "com.apple.IOTextEncryptionFamily", "com.apple.driver.AppleUSBAudio", "com.apple.driver.AppleHIDMouse", "com.apple.driver.AppleUSBHIDMouse", "com.apple.driver.AppleUSBMergeNub", "com.apple.driver.usb.networking", "com.apple.driver.usb.cdc", "com.apple.driver.usb.cdc.ecm", "com.apple.driver.usb.cdc.ncm", "com.apple.driver.usb.cdc.acm", "com.apple.driver.usb.serial", "com.apple.iokit.IOUserEthernet", "com.apple.macos.driver.AppleUSBEthernetHost", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC", "!com.apple.driver.AppleSEPManager", "!com.apple.driver.IOSlaveProcessor"]
+
+[os_overrides."macos-27.3-26C5035r".components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "QcomGeniSpi", "VerifiedRoot", "SoftwareAES", "QcaBluetooth", "Ath12kWifi"]
+
+[os_overrides."macos-27.3-26C5035r".payload]
+title = "TB321FU macOS 27.3 (26C5035r)"
+timeout = 1
+size_mib = 256
+root_policies = "{tree}/build/tb321fu-source-storage/root-policies.bin"
+# Static kernel switches live in PE_builtin_boot_args[] (package/Tb321fuWatchdogPolicy.c) to stay well under 1000 bytes.
+kernel_args = ["kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "native-ufs-zerocopy=0", "native-vroot-cache=64", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "no-lc=1", "vsync=120", "vsync-fixed=1", "dpu-scanout=2", "nt01-dpu-irq=1", "usb=1", "apfs-boot-shim=1", "ethernet=1", "gpu-power=9", "gpu-metal=1", "gpu-addon=1", "nt01-gx-lvl=12", "nt01-gpu-llcc=1", "nt01-gpu-dcvs=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "ci-mps=0", "ramoops=0xa2000000", "tb321fu-wdt-pet=1", "autoreset=180", "ramoops_reset=1"]
+# WindowServer 8-bit BGRA (26C5035r dyld_shared_cache_arm64e.03 file offset 0x5de1134):
+# Patch `tbnz w8, #0` -> `nop` via signed /chosen/text-fixups.
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+chip_id = "6050"
+# 12 GiB high-DRAM bootstrap window (0x8c007c000..0xbc007c000): leaves ~2.8 GiB per dynamic kmem range
+# with vm_compression_limit=786432 and BOOTSTRAP_TABLE_SIZE=34 pages.
+owned_memory_size = "0x300000000"
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+loader_inputs = true
+
+[os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
+"kern.maxvnodes" = 196608
+no-effaceable-storage = 1
+
+[os_overrides."macos-27.3-26C5035r".adt.product.u32]
+# MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}.
+udid-version = 2
+
+[os_overrides."macos-27.3-26C5035r".adt.root.string]
+# Override Mac17,11/K114cAP root identity so SkyLight/QuartzCore do not apply hardcoded
+# 14-inch PROLED notch safe-aperture/letterbox insets to the flat 1600x2560 LCD panel.
+model = "TB321FU"
+target-type = "kirby"
+target-sub-type = "TB321FU"
+compatible = "lenovo,tb321fu"
+manufacturer = "Lenovo"
+
+[os_overrides."macos-27.3-26C5035r".adt.product.string]
+model = "TB321FU"
+product-name = "Lenovo Legion Y700"
+product-description = "Lenovo Legion Y700"
+product-soc-name = "Snapdragon 8 Gen 3"
+unique-model = "TB321FU"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+
+[os_overrides."macos-27.3-26C5035r".bootimg]
+template = false
+max_image_bytes = 204480512
+
+[os_overrides."macos-27.3-26C5035r".payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "macos27"
+build = "26C5035r"
+data_seed_tool = "scripts/make-macos-data-seed.py"
+data_gib = 13
+skip_setup = false
+boot_shims = true
+gpu_addon = true
+audio_target = "arm64e-apple-macos27.0"
+wifi_target = "macos27"
+bluetooth_target = "macos27"
+wifi_bin_prefix = "bin"
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]

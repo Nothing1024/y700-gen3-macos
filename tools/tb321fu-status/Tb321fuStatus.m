@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Tb321fuStatus.app: lightweight native LSUIElement menu bar companion for Lenovo Legion Y700 Gen 3 (TB321FU) macOS 27.3.
+// - Live Retina menu bar summary (CPU%, RAM, Battery / Power) with zero-wakeup sleep pause
+// - Lazy Control Center-style popover (reads kern.tb321fu.perf ONLY while open):
+//     * 4-cluster SM8650P CPU frequencies & TSENS temperatures
+//     * Adreno 750v2 GPU freq & temp, Display resolution/refresh
+//     * Battery %, Voltage, Power (W), Temperature (deci-Kelvin -> C), Cycle Count
+//     * Quick 4-way screen rotation (0° / 90° / 180° / 270°) via tb321fu-rotated
+//     * Quick On-Screen Keyboard toggle via tb321fu-osk
+//     * 1-Click Clean Reboot to Android via AppleEvent kAERestart -> loginwindow -> PE_halt_restart
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/IOKitLib.h>
+#import <mach/mach.h>
+#import <sys/mount.h>
+#import <sys/sysctl.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <net/if_dl.h>
+#import <notify.h>
+
+static bool isChineseLocale(void) {
+    NSArray<NSString *> *langs = [NSLocale preferredLanguages];
+    return langs.count > 0 && [langs.firstObject hasPrefix:@"zh"];
+}
+
+static NSString *L(NSString *en, NSString *zh) {
+    return isChineseLocale() ? zh : en;
+}
+
+typedef struct {
+    double cpuPct;
+    double memUsedGiB;
+    double memTotalGiB;
+    int battPct;
+    int battMv;
+    int battMa;
+    double battWatts;
+    double battTempC;
+    int battCycles;
+    BOOL battCharging;
+    BOOL battOnline;
+    double netRxKBps;
+    double netTxKBps;
+    int dispW, dispH, dispHz, dispRot;
+    double d0MHz, d1MHz, d2MHz, d3MHz;
+    double d0C, d1C, d2C, d3C, gpuC;
+    int gpuMHz;
+    double diskFreeGiB, diskTotalGiB;
+} TbMetrics;
+
+static BOOL readSysctlString(const char *name, char *buf, size_t cap) {
+    size_t len = cap - 1;
+    if (sysctlbyname(name, buf, &len, NULL, 0) != 0) return NO;
+    buf[len < cap ? len : cap - 1] = '\0';
+    return YES;
+}
+
+static long long cfNumLL(CFDictionaryRef dict, CFStringRef key, long long fallback) {
+    if (!dict) return fallback;
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v) return fallback;
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        long long n = fallback;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &n)) return n;
+    } else if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+    }
+    return fallback;
+}
+
+static void readBattery(TbMetrics *m) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Tb321fuBattery"));
+    if (!svc) svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+    if (!svc) return;
+    CFMutableDictionaryRef props = NULL;
+    if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+        m->battPct = (int)cfNumLL(props, CFSTR("CurrentCapacity"), 0);
+        m->battMv = (int)cfNumLL(props, CFSTR("Voltage"), 0);
+        long long instMa = cfNumLL(props, CFSTR("InstantAmperage"), INT64_MIN);
+        if (instMa == INT64_MIN) instMa = cfNumLL(props, CFSTR("Amperage"), 0);
+        m->battMa = (int)instMa;
+        m->battWatts = ((double)m->battMv * (double)m->battMa) / 1000000.0;
+        long long rawT = cfNumLL(props, CFSTR("Temperature"), 0);
+        // Tb321fuBattery publishes Temperature in deci-Kelvin on macOS (e.g. 3072 = 34.05 C).
+        if (rawT > 2000 && rawT < 4500) {
+            m->battTempC = (double)rawT / 10.0 - 273.15;
+        } else if (rawT > 0 && rawT < 10000) {
+            m->battTempC = (double)rawT / 100.0;
+        }
+        m->battCycles = (int)cfNumLL(props, CFSTR("CycleCount"), 0);
+        m->battCharging = cfNumLL(props, CFSTR("IsCharging"), 0) != 0;
+        m->battOnline = cfNumLL(props, CFSTR("ExternalConnected"), 0) != 0;
+        CFRelease(props);
+    }
+    IOObjectRelease(svc);
+}
+
+static void readPerfDetail(TbMetrics *m) {
+    char buf[8192] = {};
+    if (!readSysctlString("kern.tb321fu.perf", buf, sizeof(buf))) return;
+    const char *p = NULL;
+    if ((p = strstr(buf, "d0(cpus=")) && (p = strstr(p, "state="))) m->d0MHz = strtod(p + 6, NULL);
+    if ((p = strstr(buf, "d1(cpus=")) && (p = strstr(p, "state="))) m->d1MHz = strtod(p + 6, NULL);
+    if ((p = strstr(buf, "d2(cpus=")) && (p = strstr(p, "state="))) m->d2MHz = strtod(p + 6, NULL);
+    if ((p = strstr(buf, "d3(cpus=")) && (p = strstr(p, "state="))) m->d3MHz = strtod(p + 6, NULL);
+    if ((p = strstr(buf, "TB321FU thermal:"))) {
+        const char *q;
+        if ((q = strstr(p, "d0="))) m->d0C = strtod(q + 3, NULL);
+        if ((q = strstr(p, "d1="))) m->d1C = strtod(q + 3, NULL);
+        if ((q = strstr(p, "d2="))) m->d2C = strtod(q + 3, NULL);
+        if ((q = strstr(p, "d3="))) m->d3C = strtod(q + 3, NULL);
+        if ((q = strstr(p, "gpu="))) m->gpuC = strtod(q + 4, NULL);
+    }
+    if ((p = strstr(buf, "TB321FU gpu-dcvs:"))) {
+        const char *lp = strchr(p, '(');
+        if (lp) m->gpuMHz = (int)strtol(lp + 1, NULL, 10);
+    }
+}
+
+static void readDisplayAndDisk(TbMetrics *m) {
+    CGDirectDisplayID d = CGMainDisplayID();
+    if (d) {
+        m->dispW = (int)CGDisplayPixelsWide(d);
+        m->dispH = (int)CGDisplayPixelsHigh(d);
+        m->dispRot = ((int)(CGDisplayRotation(d) + 0.5) % 360 + 360) % 360;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+        if (mode) {
+            m->dispHz = (int)(CGDisplayModeGetRefreshRate(mode) + 0.5);
+            CGDisplayModeRelease(mode);
+        }
+        if (m->dispHz <= 0) m->dispHz = 120;
+    }
+    struct statfs sf;
+    if (statfs("/System/Volumes/Data", &sf) == 0 || statfs("/", &sf) == 0) {
+        m->diskTotalGiB = ((double)sf.f_blocks * (double)sf.f_bsize) / (1024.0 * 1024.0 * 1024.0);
+        m->diskFreeGiB = ((double)sf.f_bavail * (double)sf.f_bsize) / (1024.0 * 1024.0 * 1024.0);
+    }
+}
+
+static void runHelperAsync(NSString *path, NSArray<NSString *> *args, dispatch_block_t done) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:path];
+        task.arguments = args;
+        task.standardOutput = [NSPipe pipe];
+        task.standardError = [NSPipe pipe];
+        NSError *err = nil;
+        if ([task launchAndReturnError:&err]) {
+            [task waitUntilExit];
+        }
+        if (done) dispatch_async(dispatch_get_main_queue(), done);
+    });
+}
+
+static OSStatus requestCleanRestartToAndroid(void) {
+    const ProcessSerialNumber psn = {0, kSystemProcess};
+    AEAddressDesc target = {typeNull, NULL};
+    OSStatus err = AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target);
+    if (err != noErr) return err;
+
+    AppleEvent event = {typeNull, NULL};
+    err = AECreateAppleEvent(kCoreEventClass, kAERestart, &target, kAutoGenerateReturnID, kAnyTransactionID, &event);
+    AEDisposeDesc(&target);
+    if (err != noErr) return err;
+
+    AppleEvent reply = {typeNull, NULL};
+    err = AESendMessage(&event, &reply, kAENoReply, kAEDefaultTimeout);
+    AEDisposeDesc(&event);
+    if (reply.descriptorType != typeNull) AEDisposeDesc(&reply);
+    return err;
+}
+
+@interface TbStatusDelegate : NSObject <NSApplicationDelegate, NSPopoverDelegate>
+@property (strong) NSStatusItem *statusItem;
+@property (strong) NSPopover *popover;
+@property (strong) NSTimer *timer;
+@property (assign) BOOL paused;
+@property (assign) BOOL popoverOpen;
+@property (assign) uint64_t prevUser, prevSys, prevIdle, prevNice;
+@property (assign) uint64_t prevRx, prevTx;
+@property (assign) double prevNetTime;
+
+@property (strong) NSTextField *lblTitle;
+@property (strong) NSTextField *lblCpu;
+@property (strong) NSTextField *lblClusters;
+@property (strong) NSTextField *lblGpuDisp;
+@property (strong) NSTextField *lblMemDisk;
+@property (strong) NSTextField *lblBatt;
+@property (strong) NSTextField *lblNet;
+@property (strong) NSSegmentedControl *segRotate;
+@end
+
+@implementation TbStatusDelegate
+
+- (NSTextField *)makeLabel:(NSFont *)font color:(NSColor *)color {
+    NSTextField *tf = [NSTextField labelWithString:@""];
+    tf.font = font;
+    tf.textColor = color;
+    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    tf.maximumNumberOfLines = 2;
+    return tf;
+}
+
+- (void)buildPopover {
+    NSViewController *vc = [[NSViewController alloc] init];
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 324, 318)];
+    vc.view = root;
+
+    NSStackView *stack = [[NSStackView alloc] initWithFrame:NSInsetRect(root.bounds, 14, 12)];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 8;
+    stack.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:stack];
+
+    NSFont *titleFont = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    NSFont *monoFont = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    NSFont *secFont = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+
+    self.lblTitle = [self makeLabel:titleFont color:NSColor.labelColor];
+    self.lblTitle.stringValue = L(@"Legion Y700 Gen 3 · macOS 27.3", @"拯救者 Y700 三代 · macOS 27.3");
+    [stack addArrangedSubview:self.lblTitle];
+
+    self.lblCpu = [self makeLabel:monoFont color:NSColor.labelColor];
+    self.lblClusters = [self makeLabel:monoFont color:NSColor.secondaryLabelColor];
+    self.lblGpuDisp = [self makeLabel:monoFont color:NSColor.labelColor];
+    self.lblMemDisk = [self makeLabel:monoFont color:NSColor.labelColor];
+    self.lblBatt = [self makeLabel:monoFont color:NSColor.labelColor];
+    self.lblNet = [self makeLabel:monoFont color:NSColor.secondaryLabelColor];
+
+    for (NSTextField *f in @[self.lblCpu, self.lblClusters, self.lblGpuDisp, self.lblMemDisk, self.lblBatt, self.lblNet]) {
+        [stack addArrangedSubview:f];
+    }
+
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, 296, 1)];
+    sep1.boxType = NSBoxSeparator;
+    [stack addArrangedSubview:sep1];
+
+    NSTextField *rotLbl = [self makeLabel:secFont color:NSColor.secondaryLabelColor];
+    rotLbl.stringValue = L(@"Screen Orientation", @"屏幕方向（4 向原生旋转）");
+    [stack addArrangedSubview:rotLbl];
+
+    self.segRotate = [NSSegmentedControl segmentedControlWithLabels:@[@"0°", @"90°", @"180°", @"270°"]
+                                                       trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                             target:self
+                                                             action:@selector(onRotateChanged:)];
+    [stack addArrangedSubview:self.segRotate];
+
+    NSStackView *row = [[NSStackView alloc] init];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.spacing = 8;
+
+    NSButton *btnOsk = [NSButton buttonWithTitle:L(@"Toggle Keyboard", @"切换屏幕键盘")
+                                          target:self
+                                          action:@selector(onToggleOsk:)];
+    btnOsk.bezelStyle = NSBezelStyleRounded;
+    [row addArrangedSubview:btnOsk];
+
+    NSButton *btnAndroid = [NSButton buttonWithTitle:L(@"Reboot to Android", @"重启回 Android")
+                                              target:self
+                                              action:@selector(onRebootAndroid:)];
+    btnAndroid.bezelStyle = NSBezelStyleRounded;
+    [row addArrangedSubview:btnAndroid];
+    [stack addArrangedSubview:row];
+
+    self.popover = [[NSPopover alloc] init];
+    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.contentViewController = vc;
+    self.popover.delegate = self;
+}
+
+- (void)sampleCpuAndMem:(TbMetrics *)m {
+    host_cpu_load_info_data_t cpu;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &count) == KERN_SUCCESS) {
+        uint64_t u = cpu.cpu_ticks[CPU_STATE_USER], s = cpu.cpu_ticks[CPU_STATE_SYSTEM];
+        uint64_t i = cpu.cpu_ticks[CPU_STATE_IDLE], n = cpu.cpu_ticks[CPU_STATE_NICE];
+        uint64_t du = u - self.prevUser, ds = s - self.prevSys, di = i - self.prevIdle, dn = n - self.prevNice;
+        uint64_t tot = du + ds + di + dn;
+        if (tot > 0 && self.prevIdle > 0) m->cpuPct = 100.0 * (double)(du + ds + dn) / (double)tot;
+        self.prevUser = u; self.prevSys = s; self.prevIdle = i; self.prevNice = n;
+    }
+
+    uint64_t memTotal = 0;
+    size_t sz = sizeof(memTotal);
+    sysctlbyname("hw.memsize", &memTotal, &sz, NULL, 0);
+    m->memTotalGiB = (double)memTotal / (1024.0 * 1024.0 * 1024.0);
+
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vmCount = HOST_VM_INFO64_COUNT;
+    vm_size_t pageSize = 4096;
+    host_page_size(mach_host_self(), &pageSize);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vmCount) == KERN_SUCCESS) {
+        uint64_t usedPages = vm.active_count + vm.wire_count + vm.compressor_page_count;
+        m->memUsedGiB = ((double)usedPages * (double)pageSize) / (1024.0 * 1024.0 * 1024.0);
+    }
+
+}
+
+- (void)sampleNet:(TbMetrics *)m {
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) == 0) {
+        uint64_t rx = 0, tx = 0;
+        for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+            if (!p->ifa_name || strcmp(p->ifa_name, "en0") != 0) continue;
+            if (p->ifa_addr && p->ifa_addr->sa_family == AF_LINK && p->ifa_data) {
+                const struct if_data *d = (const struct if_data *)p->ifa_data;
+                rx = d->ifi_ibytes;
+                tx = d->ifi_obytes;
+                break;
+            }
+        }
+        freeifaddrs(ifa);
+        double now = CACurrentMediaTime();
+        if (self.prevNetTime > 0 && now > self.prevNetTime && rx >= self.prevRx && tx >= self.prevTx) {
+            double dt = now - self.prevNetTime;
+            m->netRxKBps = (double)(rx - self.prevRx) / (1024.0 * dt);
+            m->netTxKBps = (double)(tx - self.prevTx) / (1024.0 * dt);
+        }
+        self.prevRx = rx; self.prevTx = tx; self.prevNetTime = now;
+    }
+}
+
+- (void)refreshUI {
+    if (self.paused) return;
+    TbMetrics m = {};
+    [self sampleCpuAndMem:&m];
+    readBattery(&m);
+
+    NSString *title = [NSString stringWithFormat:@"Y700 %.0f%% · %d%%", m.cpuPct, m.battPct];
+    if (![title isEqualToString:self.statusItem.button.title]) {
+        self.statusItem.button.title = title;
+    }
+
+    if (!self.popoverOpen) return;
+
+    [self sampleNet:&m];
+    readPerfDetail(&m);
+    readDisplayAndDisk(&m);
+
+    self.lblCpu.stringValue = [NSString stringWithFormat:@"CPU %.1f%%  (X4 %.0fMHz %.1f°C)",
+                               m.cpuPct, m.d2MHz, m.d2C];
+    self.lblClusters.stringValue = [NSString stringWithFormat:@"A720H %.0fM(%.0f°C) · A720L %.0fM · A520 %.0fM",
+                                    m.d3MHz, m.d3C, m.d1MHz, m.d0MHz];
+    self.lblGpuDisp.stringValue = [NSString stringWithFormat:@"GPU Adreno 750 %dMHz %.1f°C · %dx%d@%dHz",
+                                   m.gpuMHz > 0 ? m.gpuMHz : 903, m.gpuC, m.dispW, m.dispH, m.dispHz];
+    self.lblMemDisk.stringValue = [NSString stringWithFormat:@"RAM %.1f/%.1fG · Data %.1f/%.1fG free",
+                                   m.memUsedGiB, m.memTotalGiB, m.diskFreeGiB, m.diskTotalGiB];
+    self.lblBatt.stringValue = [NSString stringWithFormat:@"%@ %d%% · %.2fV · %+.1fW · %.1f°C (%d cyc)",
+                                m.battCharging ? @"CHG" : (m.battOnline ? @"AC" : @"BAT"),
+                                m.battPct, m.battMv / 1000.0, m.battWatts, m.battTempC, m.battCycles];
+    self.lblNet.stringValue = [NSString stringWithFormat:@"Wi-Fi en0 ↓%.1f KB/s  ↑%.1f KB/s",
+                               m.netRxKBps, m.netTxKBps];
+
+    NSInteger idx = (m.dispRot == 90) ? 1 : (m.dispRot == 180) ? 2 : (m.dispRot == 270) ? 3 : 0;
+    self.segRotate.selectedSegment = idx;
+}
+
+- (void)onStatusClick:(id)sender {
+    (void)sender;
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    } else {
+        self.popoverOpen = YES;
+        [self refreshUI];
+        [self.popover showRelativeToRect:self.statusItem.button.bounds
+                                  ofView:self.statusItem.button
+                           preferredEdge:NSRectEdgeMinY];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+- (void)popoverDidClose:(NSNotification *)note {
+    (void)note;
+    self.popoverOpen = NO;
+}
+
+- (void)onRotateChanged:(NSSegmentedControl *)seg {
+    static const int kDeg[4] = {0, 90, 180, 270};
+    NSInteger i = seg.selectedSegment;
+    if (i < 0 || i > 3) return;
+    // Close popover, disable rotate control, and pause 2s CoreGraphics display polling
+    // before triggering SkyLight display reconfiguration (prevents popover/CG race freeze).
+    [self.popover performClose:nil];
+    self.segRotate.enabled = NO;
+    [self setPausedState:YES];
+    NSString *degStr = [NSString stringWithFormat:@"%d", kDeg[i]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        runHelperAsync(@"/private/var/ngpu/bin/tb321fu-rotated", @[@"--set", degStr], ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                self.segRotate.enabled = YES;
+                [self setPausedState:NO];
+            });
+        });
+    });
+}
+
+- (void)onToggleOsk:(id)sender {
+    (void)sender;
+    runHelperAsync(@"/private/var/ngpu/bin/tb321fu-osk", @[@"--toggle"], nil);
+}
+
+- (void)onRebootAndroid:(id)sender {
+    (void)sender;
+    [self.popover performClose:nil];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = L(@"Reboot to Android?", @"重启并切换回 Android？");
+    alert.informativeText = L(@"macOS will cleanly close apps, sync disk, and reboot into stock Android.",
+                              @"macOS 会安全关闭应用、同步磁盘数据，然后重启回到原生 Android。");
+    [alert addButtonWithTitle:L(@"Reboot to Android", @"重启回 Android")];
+    [alert addButtonWithTitle:L(@"Cancel", @"取消")];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        (void)requestCleanRestartToAndroid();
+    }
+}
+
+- (void)setPausedState:(BOOL)pause {
+    self.paused = pause;
+    if (pause) {
+        [self.timer invalidate];
+        self.timer = nil;
+    } else if (!self.timer) {
+        self.timer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                      target:self
+                                                    selector:@selector(refreshUI)
+                                                    userInfo:nil
+                                                     repeats:YES];
+        self.timer.tolerance = 0.5;
+        [self refreshUI];
+    }
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    [self buildPopover];
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    self.statusItem.button.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+    self.statusItem.button.title = @"Y700";
+    self.statusItem.button.target = self;
+    self.statusItem.button.action = @selector(onStatusClick:);
+
+    NSNotificationCenter *wc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:YES];
+    }];
+    [wc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:YES];
+    }];
+    [wc addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:YES];
+    }];
+    [wc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:NO];
+    }];
+    [wc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:NO];
+    }];
+    [wc addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; [self setPausedState:NO];
+    }];
+
+    [self setPausedState:NO];
+}
+
+@end
+
+int main(int argc, const char **argv) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        app.activationPolicy = NSApplicationActivationPolicyAccessory;
+        TbStatusDelegate *delegate = [[TbStatusDelegate alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}

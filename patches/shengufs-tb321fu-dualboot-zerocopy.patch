@@ -1,0 +1,490 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 4560ea7..0e72a07 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -42,6 +42,7 @@ extern "C" {
+ #include <pexpert/pexpert.h>
+ #include <kern/debug.h>
+ #include "GccUfs.h"
++#include "Tb321fuPartition.h"
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "CompletionWait.h"
+@@ -1125,7 +1126,7 @@ static uint64_t hostDmaAddress (const void *va)
+   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
+   return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
+ }
+-extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
++extern "C" void native_ufs_set_zero_copy (int) { /* TB321FU requires staged transfers. */ }
+ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
+ 
+ static void hostEnableInterrupt (void)
+@@ -1459,7 +1460,10 @@ static bool hostBringUp (const char **why)
+     }
+     gDmaLimit = limit;
+   }
+-  hostSlotsUpgrade (regionSlots, entries, wide);
++  uint32_t noUp = 0;
++  if (!PE_parse_boot_argn ("native-ufs-no-upgrade", &noUp, sizeof (noUp)) || !noUp) {
++    hostSlotsUpgrade (regionSlots, entries, wide);
++  }
+   if (!hostStartQueue (why)) return false;
+   gRootDiagnostic.stage = "NOP OUT";
+   // NOP OUT proves the transport before touching the SCSI layer.
+@@ -1732,47 +1736,17 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
+ 
+ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+ {
+-  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+-  uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
+-  if (!buffer) return 0;
+-  int found = 0;
+-  const size_t length = strlen (name);
+-  for (uint32_t l = 0; l < 6 && !found; ++l) {
+-    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
+-    uint64_t entriesLba;
+-    uint32_t count, size;
+-    memcpy (&entriesLba, buffer + 72, 8);
+-    memcpy (&count, buffer + 80, 4);
+-    memcpy (&size, buffer + 84, 4);
+-    if (size < 128 || size > 4096 || count > 512) continue;
+-    for (uint32_t i = 0; i < count && !found; ++i) {
+-      const uint64_t at = static_cast<uint64_t> (i) * size;
+-      if (i == 0 || at % 4096 < size) {
+-        if (hostRead4k (static_cast<uint8_t> (l), entriesLba + at / 4096, 1, buffer) != kIOReturnSuccess) break;
+-      }
+-      const uint8_t *entry = buffer + at % 4096;
+-      uint64_t firstLba, lastLba;
+-      memcpy (&firstLba, entry + 32, 8);
+-      memcpy (&lastLba, entry + 40, 8);
+-      if (!firstLba || lastLba < firstLba) continue;
+-      size_t n = 0;
+-      while (n < length && n < 36 && entry[56 + 2 * n] == static_cast<uint8_t> (name[n]) && entry[57 + 2 * n] == 0) ++n;
+-      if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
+-        *lun = l;
+-        *first = firstLba;
+-        *blocks = lastLba - firstLba + 1;
+-        found = 1;
+-      }
+-    }
+-  }
+-  IOFree (buffer, 4096);
+-  return found;
++  if (!gHost.ready || !gStoreGeometry.valid || !name || strcmp(name, "unixnu") || !lun || !first || !blocks) return 0;
++  *lun = 0;
++  *first = kUnixnuFirst;
++  *blocks = kUnixnuLast - kUnixnuFirst + 1;
++  return 1;
+ }
+ 
+ // Reads `blocks` 4096-byte blocks from lba of the LUN (absolute, as native_ufs_part_find returned them).
+ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+-  if (!gHost.ready || !dst || !blocks || lun > 5) return 0;
++  if (!gHost.ready || !gStoreGeometry.valid || !dst || lun != 0 || !tb321fuUnixnuRange(lba, blocks)) return 0;
+   while (blocks) {
+     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+     if (hostRead4k (static_cast<uint8_t> (lun), lba, chunk, dst) != kIOReturnSuccess) return 0;
+@@ -2057,6 +2031,7 @@ static void rootDiagnosticFailure (const char *reason)
+   gRootDiagnostic.failures = native_ufs_block_failures;
+   formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
+   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
++  printf ("\n%s\n", gRootDiagnosticText);
+   panic ("%s", gRootDiagnosticText);
+ }
+ 
+@@ -2874,6 +2849,8 @@ bool NativeUfs::start (IOService *provider)
+   unsigned probe = 0, rootMode = 0;
+   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
+   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
++  // Board runtime never executes the legacy raw disk probe commands.
++  if (probe) return false;
+   native_ufs_probe_requested = probe != 0;
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036..5aa5f56 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -84,7 +84,8 @@ static uint32_t loadBe32 (const uint8_t *at)
+ struct UfsPrd { uint64_t addr; uint32_t bytes; };
+ static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
+ static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
+-static bool gZeroCopy = true;
++#include "Tb321fuPartition.h"
++static constexpr bool gZeroCopy = false;
+ // Data commands by path, for the log: straight to or from the caller's pages, or through the slot's data area with a copy.
+ static volatile uint64_t gDirectCommands = 0, gStagedCommands = 0;
+ // Commands in flight, for the log: when each slot's doorbell rang (0 while the slot has no command out) and the command's opcode (the
+@@ -189,6 +190,24 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
+   cacheInvalidate (slot.ucd, kPrdtOffset);
+   if (dataBytes && direction != 1) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
++  if (*ocs != 0) {
++    const uint32_t *uw = reinterpret_cast<const uint32_t *> (slot.utrd);
++    const uint32_t *pt = reinterpret_cast<const uint32_t *> (slot.ucd + kPrdtOffset);
++    const uint8_t *rp = slot.ucd + kRspOffset;
++    printf ("[UFS_OCS_FAIL] slot=%u entry=%u dir=%u bytes=%u zc=%u direct=%llu staged=%llu ocs=%x\n"
++            "  UTRD: %08x %08x %08x %08x %08x %08x %08x %08x\n"
++            "  CMD : op=%02x lba=%02x%02x%02x%02x cnt=%02x%02x edtl=%08x\n"
++            "  RSP : %08x %08x %08x %08x\n"
++            "  PRD0: lo=%08x hi=%08x dbc=%08x  PRD1: lo=%08x hi=%08x dbc=%08x\n",
++            slot.index, slot.entry, direction, dataBytes, gZeroCopy ? 1U : 0U,
++            static_cast<unsigned long long> (gDirectCommands), static_cast<unsigned long long> (gStagedCommands),
++            *ocs,
++            uw[0], uw[1], uw[2], uw[3], uw[4], uw[5], uw[6], uw[7],
++            slot.ucd[16], slot.ucd[18], slot.ucd[19], slot.ucd[20], slot.ucd[21],
++            slot.ucd[23], slot.ucd[24], loadBe32 (slot.ucd + 12),
++            loadBe32 (rp), loadBe32 (rp + 4), loadBe32 (rp + 8), loadBe32 (rp + 12),
++            pt[0], pt[1], pt[3], pt[4], pt[5], pt[7]);
++  }
+   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
+ }
+ 
+@@ -272,6 +291,18 @@ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *
+   *scsiStatus = 0xffff;
+   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
+       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
++  // Recheck the encoded READ/WRITE(10) range immediately before submission.
++  if (cdb[0] == 0x28 || cdb[0] == 0x2a) {
++    if (cdbLength != 10) return kIOReturnBadArgument;
++    uint64_t first = loadBe32 (cdb + 2);
++    uint32_t count = (uint32_t(cdb[7]) << 8) | cdb[8];
++    if (dataBytes != count * 4096U ||
++        (cdb[0] == 0x28 ? direction != 2 || !tb321fuReadRange(lun, first, count)
++                         : direction != 1 || lun != 0 || !tb321fuUnixnuRange(first, count)))
++      return kIOReturnBadArgument;
++  } else if (direction == 1) {
++    return kIOReturnBadArgument;
++  }
+   if (!hostClearUcd (slot)) return kIOReturnNotReady;
+   uint8_t *ucd = slot.ucd;
+   const uint8_t tag = static_cast<uint8_t> (slot.entry);
+@@ -483,7 +514,7 @@ static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
+ // qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
+ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+-  if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
++  if (!gHost.ready || !dst || !tb321fuReadRange (lun, lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+   UfsPrd prd[kMaxPrds];
+@@ -526,7 +557,7 @@ static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0
+ 
+ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ {
+-  if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
++  if (gLogOpen || !tb321fuUnixnuRange (first, blocks)) return false;
+   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+   gLogFirst = first;
+   gLogBlocks = blocks;
+@@ -536,13 +567,14 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ 
+ static bool hostInWindow (uint64_t lba, uint32_t blocks)
+ {
++  if (!tb321fuUnixnuRange (lba, blocks)) return false;
+   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
+   return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+ }
+ 
+ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ {
+-  if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
++  if (gStoreOpen || !tb321fuUnixnuRange (first, blocks)) return false;
+   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+   gStoreFirst = first;
+   gStoreBlocks = blocks;
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..45ce3eb 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
++#include "Tb321fuPartition.h"
+ // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
+ struct RootWindow {
+@@ -56,8 +57,7 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
++// Reject an unexpected disk layout before reading any partition contents.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+   gRootDiagnostic.stage = "GPT header";
+@@ -85,7 +85,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   layout->gptEntriesCrc = entriesCrc;
+   layout->gptEntriesLba = entriesLba;
+   layout->gptEntryCount = count;
+-  if (entriesLba < 2 || entriesLba > 64 || !count || count > 128) {
++  if (entriesLba != 2 || count != 32) {
+     *why = "GPT geometry";
+     return false;
+   }
+@@ -105,8 +105,16 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
+-  bool found = false;
++  static const char wantedDual[] = "unixnu";
++  auto matchesName = [](const uint8_t *entry, const char *name, size_t len) {
++    for (size_t c = 0; c < len; c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (name[c]) || entry[57 + 2 * c] != 0)
++        return false;
++    }
++    return true;
++  };
++  bool foundDual = false;
++  uint64_t dualFirst = 0, dualLast = 0;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -122,33 +130,28 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+-        match = false;
+-        break;
+-      }
+-    }
+-    if (match) {
+-      if (found) {
+-        *why = "duplicate userdata partition";
++    if (matchesName (entry, wantedDual, sizeof (wantedDual))) {
++      if (foundDual || index != kUnixnuIndex) {
++        *why = "unexpected unixnu partition index";
+         return false;
+       }
+-      layout->userdataFirst = le64 (entry + 32);
+-      layout->userdataLast = le64 (entry + 40);
+-      found = true;
++      dualFirst = entryFirst;
++      dualLast = entryLast;
++      foundDual = true;
+     }
+   }
+-  if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++  if (!foundDual || dualFirst != kUnixnuFirst || dualLast != kUnixnuLast) {
++    *why = "TB321FU: missing or misplaced unixnu sda17";
+     return false;
+   }
++  layout->userdataFirst = dualFirst;
++  layout->userdataLast = dualLast;
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "unixnu first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+diff --git a/SmmuTakeover.h b/SmmuTakeover.h
+index c30f5a9..67ce317 100644
+--- a/SmmuTakeover.h
++++ b/SmmuTakeover.h
+@@ -4,6 +4,7 @@ struct UfsSmmuPlan {
+   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
+   uint32_t smr = 0, s2cr = 0;
+   bool reuse = false;
++  bool firmwareBypass = false;
+   const char *error = nullptr;
+ };
+ // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
+@@ -96,6 +97,47 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
+     if (!next.error) return next;
+     if (!retryable(next.error)) break;
+   }
++  // If firmware already mapped this exact stream exclusively onto a VA64=1 Stage-1 bypass bank
++  // (e.g. SM8650P / TB321FU ABL slot 0 -> bank 0 with SCTLR.M=0, CBA2R.VA64=1, CBAR.TYPE=1),
++  // reuse that verified bypass bank directly without modifying any SMMU register.
++  if (!__builtin_strcmp(first.error, "conflicting UFS stream mapping") &&
++      first.slot != 0xffffffffU &&
++      ((first.smr >> 16) & 0x7fffU) == 0 &&
++      (first.smr & 0x7fffU) == stream &&
++      ((first.s2cr >> 16) & 3U) == 0) {
++    uint32_t idr0 = read(0x20), idr1 = read(0x24);
++    unsigned count = idr0 & 255U;
++    if (count > 128) count = 128;
++    unsigned banks = idr1 & 255U;
++    unsigned pages = 1U << (((idr1 >> 28) & 7U) + 1U);
++    unsigned bank = first.s2cr & 255U;
++    if (bank < banks && pages <= 128 && (pages + banks) * 4096 <= 0xd0000) {
++      unsigned matches = 0, bankUsers = 0;
++      for (unsigned i = 0; i < count; ++i) {
++        uint32_t smr = read(0x800 + 4 * i);
++        if (!(smr & 0x80000000U)) continue;
++        uint32_t s2cr = read(0xc00 + 4 * i);
++        uint32_t mask = (smr >> 16) & 0x7fffU;
++        if (((smr ^ stream) & 0x7fffU & ~mask) == 0) ++matches;
++        if (((s2cr >> 16) & 3U) == 0 && (s2cr & 255U) == bank) ++bankUsers;
++      }
++      uint32_t sctlr = read((pages + bank) * 4096);
++      uint32_t cbar = read(0x1000 + 4 * bank);
++      uint32_t cba2r = read(0x1800 + 4 * bank);
++      if (matches == 1 && bankUsers == 1 &&
++          (sctlr & 1U) == 0 && (cba2r & 1U) == 1U && ((cbar >> 16) & 3U) == 1U) {
++        UfsSmmuPlan fw;
++        fw.slot = first.slot;
++        fw.bank = bank;
++        fw.pages = pages;
++        fw.smr = first.smr;
++        fw.s2cr = first.s2cr;
++        fw.reuse = true;
++        fw.firmwareBypass = true;
++        return fw;
++      }
++    }
++  }
+   return first;
+ }
+ 
+@@ -107,6 +149,14 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read
+ {
+   if (p.error) return p.error;
+   unsigned cb = (p.pages + p.bank) * 4096;
++  if (p.firmwareBypass) {
++    if ((read(cb) & 1U) != 0 || (read(0x1800 + 4 * p.bank) & 1U) != 1U ||
++        ((read(0x1000 + 4 * p.bank) >> 16) & 3U) != 1U ||
++        read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
++        read(0xc00 + 4 * p.slot) != p.bank)
++      return "SMMU firmware bypass readback";
++    return nullptr;
++  }
+   if (!p.reuse) write(cb, 0);
+   if (read(cb) != 0) return "SMMU bypass disable readback";
+   // Set VA64 before exposing a newly allocated stream. Repair an exclusive
+diff --git a/Tb321fuPartition.h b/Tb321fuPartition.h
+new file mode 100644
+index 0000000..706bf67
+--- /dev/null
++++ b/Tb321fuPartition.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// TB321FU, LUN 0. All block numbers are in 4096-byte sectors.
++// Only the primary GPT header and entry array may be read outside unixnu.
++constexpr uint64_t kUnixnuFirst = 114976512;
++constexpr uint64_t kUnixnuLast = 123365119;
++constexpr uint32_t kUnixnuIndex = 16; // sda17
++static inline bool tb321fuUnixnuRange(uint64_t first, uint64_t blocks)
++{
++  return first >= kUnixnuFirst && first <= kUnixnuLast && blocks && blocks - 1 <= kUnixnuLast - first;
++}
++static inline bool tb321fuReadRange(uint32_t lun, uint64_t first, uint64_t blocks)
++{
++  return lun == 0 && (tb321fuUnixnuRange(first, blocks) ||
++                      (first == 1 && blocks == 1) || (first == 2 && blocks == 1));
++}
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..3d39ed2 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -13,11 +13,13 @@ constexpr IOReturn kIOReturnSuccess=0;
+ constexpr unsigned kDataMax=131072;
+ static UfsRootDiagnostics gRootDiagnostic;
+ static uint8_t header[4096],entries[16384],manifest[4096];
+-static uint64_t userdata=8;
++#include "../Tb321fuPartition.h"
++static constexpr uint64_t userdata=kUnixnuFirst;
++static uint8_t *const part=entries+128*kUnixnuIndex;
+ static unsigned reads;
+ static bool failRead;
+-static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
+-  ++reads; if(failRead) return 1;
++static IOReturn hostRead4k(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) {
++  assert(tb321fuReadRange(lun,lba,blocks)); ++reads; if(failRead) return 1;
+   if(lba==1 && blocks==1) memcpy(out,header,4096);
+   else if(lba==2 && blocks<=4) memcpy(out,entries,blocks*4096);
+   else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
+@@ -34,12 +36,15 @@ static void checksums() {
+ }
+ static void fixture() {
+   memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
+-  reads=0; failRead=false; userdata=8;
++  reads=0; failRead=false;
+   memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
+-  put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
++  put64(header+24,1);put64(header+32,123365375);put64(header+40,6);put64(header+48,123365370);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+-  entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  auto android=entries+15*128;
++  android[0]=1; android[16]=2;put64(android+32,3613096);put64(android+40,kUnixnuFirst-1);
++  for(unsigned i=0;i<8;++i)android[56+2*i]="userdata"[i];
++  part[0]=1;part[16]=3;put64(part+32,kUnixnuFirst);put64(part+40,kUnixnuLast);
++  for(unsigned i=0;i<6;++i)part[56+2*i]="unixnu"[i];
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -64,12 +69,26 @@ int main(int argc,char **argv) {
+   expect([]{put32(header+80,129);},false,0);
+   expect([]{put64(header+32,UINT64_MAX);},false,0);
+   expect([]{put64(header+40,2);},false,0);
+-  expect([]{put64(header+48,511);},false,0);
+-  expect([]{put64(entries+32,1);},false,0);
+-  expect([]{put64(entries+40,UINT64_MAX);},false,0);
+-  expect([]{entries[0]=0;},false,0);
+-  expect([]{memcpy(entries+128,entries,128);},false,0);
+-  expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
++  expect([]{put64(header+48,123365375);},false,0);
++  expect([]{put64(part+32,1);},false,0);
++  expect([]{put64(part+40,UINT64_MAX);},false,0);
++  // A failed selection must not reach a partition read, including Android.
++  expect([]{part[0]=0;},false,0);assert(reads==2);
++  expect([]{part[56]='x';},false,0);assert(reads==2);
++  expect([]{part[68]='2';},false,0);assert(reads==2);
++  expect([]{put64(part+32,kUnixnuFirst+1);},false,0);assert(reads==2);
++  expect([]{put64(part+40,kUnixnuLast-1);},false,0);assert(reads==2);
++  expect([]{memcpy(entries,part,128);part[0]=0;},false,0);assert(reads==2);
++  expect([]{memcpy(entries,part,128);},false,0);assert(reads==2);
++  expect([]{put64(entries+15*128+40,kUnixnuFirst);},false,0);assert(reads==2);
++  expect([]{put64(header+72,6);},false,0);assert(reads==1);
++  assert(!tb321fuReadRange(0,3613096,1) && !tb321fuReadRange(0,kUnixnuFirst-1,2));
++  assert(!tb321fuReadRange(1,kUnixnuFirst,1) && !tb321fuReadRange(0,2,2));
++  assert(!tb321fuUnixnuRange(1,1) && !tb321fuUnixnuRange(2,1));
++  assert(!tb321fuUnixnuRange(kUnixnuLast,2) && !tb321fuUnixnuRange(kUnixnuLast,0));
++  assert(!tb321fuUnixnuRange(kUnixnuFirst,UINT64_MAX) && !tb321fuUnixnuRange(UINT64_MAX,2));
++  assert(tb321fuUnixnuRange(kUnixnuFirst,kUnixnuLast-kUnixnuFirst+1));
++  assert(tb321fuUnixnuRange(kUnixnuLast,1));
+   expect([]{failRead=true;},false,0);
+   expect([]{manifest[0]^=1;},true,1);
+   expect([]{put32(manifest+12,5);},true,2);
+@@ -110,12 +129,23 @@ int main(int argc,char **argv) {
+     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();
+     RootLayout layout;const char *why=nullptr;(void)findRootLayout(&layout,&why);
+   }
+-  if(argc==2) {
++  if(argc==4) {
++    auto loadGpt = [](const char *name) {
++      std::ifstream f(name,std::ios::binary);
++      f.seekg(4096);f.read(reinterpret_cast<char *>(header),4096);
++      f.read(reinterpret_cast<char *>(entries),4096);assert(f.gcount()==4096);
++      reads=0;
++    };
++    fixture();
++    RootLayout layout;const char *why=nullptr;
++    loadGpt(argv[2]);
++    assert(!findRootLayout(&layout,&why) && reads==2);
++    loadGpt(argv[3]);
++    assert(findRootLayout(&layout,&why) && reads==3 && layout.userdataFirst==kUnixnuFirst && layout.userdataLast==kUnixnuLast);
++    puts("PASS: saved pre-split GPT rejected after header + entries, post-split GPT selected sda17 only");
++  }
++  if(argc==2 || argc==4) {
+     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);
+-    userdata=0x2f3840;put64(entries+32,userdata);put64(entries+40,0x3d0abfa);
+-    put64(header+32,0x3d0abff);put64(header+48,0x3d0abfa);
+-    // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.
+-    put32(header+88,rootCrc32(entries,4096));put32(header+16,rootCrc32(header,92,true));
+     RootLayout layout;const char *why=nullptr;
+     assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.windows==2);
+     printf("PASS: existing root image's 4096-byte manifest, OS=%llu SystemOS=%llu; synthetic GPT uses recorded geometry, no full-image rehash\n",

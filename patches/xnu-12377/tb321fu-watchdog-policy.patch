@@ -1,0 +1,25 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0abcbde..509c8b0 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9917,13 +9917,13 @@ load_init_program(proc_t p)
+ #endif
+ 	boot_progress_stage("Data mount returned");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+-#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+-	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+-	boot_progress_stage("temporary watchdog launch policy enter");
+-	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+-	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+-	boot_progress_stage("temporary watchdog launch policy ready");
+-#endif
++	extern int sheng_boot_watchdog_policy(void *, uint64_t) __attribute__((weak_import));
++	if (&sheng_boot_watchdog_policy) {
++		boot_progress_stage("temporary watchdog launch policy enter");
++		int policy_error = sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++		if (policy_error) panic("tb321fu watchdog launch policy failed: %d", policy_error);
++		boot_progress_stage("temporary watchdog launch policy ready");
++	}
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();

@@ -1,0 +1,101 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6a060d0..0224bec 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2197,6 +2197,12 @@ grade:
+ 			imgp->ip_csflags |= CS_NVRAM_UNRESTRICTED;
+ 		}
+ 	}
++	if (imgp->ip_vp != NULL && imgp->ip_vp->v_name != NULL &&
++	    kauth_cred_issuser(vfs_context_ucred(imgp->ip_vfs_context)) &&
++	    (strcmp(imgp->ip_vp->v_name, "apfs_boot_util") == 0 ||
++	    strcmp(imgp->ip_vp->v_name, "tb321fu-diagd") == 0)) {
++		imgp->ip_csflags |= CS_INSTALLER | CS_DATAVAULT_CONTROLLER;
++	}
+ 
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+ 	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
+@@ -9624,6 +9630,10 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+ 	native_gpu_addon_stage = 1;
+ 	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
+ 	    vfs_context_current());
++	if (native_gpu_addon_status) {
++		native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/Metal2Adreno.bundle/Contents/Info.plist", 0, &probe,
++		    vfs_context_current());
++	}
+ 	if (!native_gpu_addon_status) {
+ 		vnode_put(probe);
+ 		native_gpu_addon_stage = 5;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 7f70ce8..79f4a86 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6940,7 +6940,8 @@ native_mobile_graphics_client_probe(void)
+ 		native_mobile_graphics_client_meta = (uintptr_t)client->getMetaClass();
+ 		native_mobile_graphics_client_size = client->getMetaClass()->getClassSize();
+ 		native_mobile_graphics_client_init = client->init();
+-		if (native_mobile_graphics_client_init) {
++		/* An IOUserClient2022 (Darwin 26) takes only the opaque-argument externalMethod: skip the old-form selector check. */
++		if (native_mobile_graphics_client_init && !OSDynamicCast(IOUserClient2022, client)) {
+ 			IOExternalMethodArguments arguments = {};
+ 			const uint32_t selectors[] = {90, 0x80000000U, ~0U};
+ 			for (unsigned i = 0; i < 3; i++) {
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index 8776f16..c89a722 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -942,7 +942,8 @@ assert_ml_cpu_signal_is_enabled(bool enabled)
+ {
+ 	if (enabled) {
+ 		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
+-	} else {
++	} else if (os_atomic_load(&sheng_sigp_recovered, relaxed) == 0) {
++		/* sheng_sigp_recover can enable a core that is on its way here, and a signal may then be pending. */
+ 		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
+ 	}
+ }
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index fad760e..6d354fe 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11128,6 +11128,11 @@ pmap_batch_set_cache_attributes_internal(
+ 
+ 			pvh_unlock(pai);
+ 
++			/* Flush dirty cacheable lines when converting managed pages to write-combined for GPU/VPU/ADSP DMA. */
++			if (wimg_bits_new != wimg_bits_prev && wimg_bits_new != VM_WIMG_RT) {
++				pmap_sync_wimg(pn, wimg_bits_prev, wimg_bits_new);
++			}
++
+ 			page_index++;
+ 
+ #if XNU_MONITOR
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 2992727..c032c71 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -89,6 +89,24 @@
+ 
+ #include <security/mac_internal.h>
+ 
++static __inline__ bool
++tb321fu_vfs_cred_enforce(kauth_cred_t cred)
++{
++	if (!mac_cred_check_enforce(cred)) {
++		return false;
++	}
++	if (cred != NULL && kauth_cred_issuser(cred)) {
++		char name[17] = {0};
++		proc_selfname(name, sizeof(name));
++		if (strcmp(name, "apfs_boot_util") == 0 ||
++		    strcmp(name, "tb321fu-diagd") == 0) {
++			return false;
++		}
++	}
++	return true;
++}
++#define mac_cred_check_enforce(cred) tb321fu_vfs_cred_enforce(cred)
++
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+ 

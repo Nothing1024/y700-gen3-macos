@@ -1,0 +1,270 @@
+--- a/Nt01DisplayCmdDb.cpp
++++ b/Nt01DisplayCmdDb.cpp
+@@ -75,7 +75,10 @@
+             if (finalState==Ready) {
+                 unsigned camVal = 0;
+                 const bool needCam = PE_parse_boot_argn("cam", &camVal, sizeof(camVal)) && camVal > 0;
+-                const bool needWifi = Nt01Wifi::flagEnabled("nt01-wifi-rails");
++                unsigned wcnMode=0,wcnSeconds=0;
++                const bool needWifi = PE_parse_boot_argn("tb-wcn", &wcnMode, sizeof(wcnMode)) && wcnMode==2 &&
++                    PE_parse_boot_argn("tb321fu-capture-sec",&wcnSeconds,sizeof(wcnSeconds)) &&
++                    wcnSeconds>=70 && wcnSeconds<=120;
+                 if (needWifi || needCam) {
+                     auto *copy = static_cast<uint8_t *>(IOMallocData(DisplayCmdDb::aperture));
+                     if (copy) {
+--- a/Nt01WifiPower.inc
++++ b/Nt01WifiPower.inc
+@@ -3,79 +3,41 @@
+ 
+ namespace {
+ using namespace Nt01Vrm;
+-constexpr Reg wifiWait = static_cast<Reg>(0x20), wifiData = static_cast<Reg>(0x3c);
++// TB321FU survey. Only a read message on one of the 21 resolved addresses.
+ constexpr Reg wifiStatus = static_cast<Reg>(0x40);
+-constexpr uint32_t wifiWriteId = 0x10108;
+-
++static bool isWcnRequest(uint32_t address) {
++    if(!__atomic_load_n(&wifiRailBasesReady,__ATOMIC_ACQUIRE))return false;
++    for(unsigned n=0;n<Nt01Wifi::railCount;++n)
++        for(unsigned r=0;r<Nt01Wifi::registerCount;++r)
++            if(address==wifiRailBases[n]+4*r)return true;
++    return false;
++}
+ class WifiRailTransport final : public Nt01Rpmh::Transport {
+ public:
+     ColdBus bus{};
+     Nt01Vrm::State reader{};
+     Nt01Rpmh::Ticket ticket{};
+-    uint32_t oldId{}, oldAddress{}, oldData{}, oldWait{};
+-    uint32_t address{}, value{}, response{}, raw{}, done{};
+-    bool writing{}, triggered{};
+-    bool ready() const override { return bus.base != nullptr; }
++    uint32_t address{}, response{}, raw{}, done{};
++    bool ready() const override { return bus.base!=nullptr; }
+     unsigned activeMask() const override { return 1; }
+-
+-    bool restore() {
+-        bool ok = set(bus, Control, 0);
+-        ok = set(bus, CmdEnable, 0) && ok;
+-        ok = set(bus, wifiWait, oldWait) && ok;
+-        ok = set(bus, wifiData, oldData) && ok;
+-        ok = set(bus, Address, oldAddress) && ok;
+-        return set(bus, MsgId, oldId) && ok;
++    Nt01Rpmh::Issued issue(unsigned slot,const Nt01Rpmh::Command *cmd,size_t count) override {
++        using Nt01Rpmh::Issued;
++        if(slot || count!=1 || !cmd || cmd->address!=address || cmd->value ||
++           cmd->operation!=Nt01Rpmh::Operation::Read || !isWcnRequest(address))
++            return Issued::DefinitelyNotTriggered;
++        switch(issueRead(bus,reader,address)) {
++            case Result::Triggered:return Issued::Yes;
++            case Result::Quarantined:return Issued::Indeterminate;
++            default:return Issued::DefinitelyNotTriggered;
++        }
+     }
+-
+-    Nt01Rpmh::Issued issue(unsigned slot, const Nt01Rpmh::Command *cmd, size_t count) override {
+-        using Nt01Rpmh::Issued;
+-        if (slot || count != 1 || !cmd || cmd->address != address || cmd->value != value ||
+-            writing != (cmd->operation == Nt01Rpmh::Operation::Write))
+-            return Issued::DefinitelyNotTriggered;
+-        if (!writing) {
+-            switch (issueRead(bus, reader, address)) {
+-            case Result::Triggered: return Issued::Yes;
+-            case Result::Quarantined: return Issued::Indeterminate;
+-            default: return Issued::DefinitelyNotTriggered;
+-            }
+-        }
+-        if (bus.read(IrqEnable) != 1 || bus.read(IrqStatus) || bus.read(Status) != 1 ||
+-            bus.read(CmdEnable) || bus.read(Control))
+-            return Issued::DefinitelyNotTriggered;
+-        oldId = bus.read(MsgId);
+-        oldAddress = bus.read(Address);
+-        oldData = bus.read(wifiData);
+-        oldWait = bus.read(wifiWait);
+-        if (!set(bus, MsgId, wifiWriteId) || !set(bus, Address, address) ||
+-            !set(bus, wifiData, value) || !set(bus, wifiWait, oldWait | 1) ||
+-            !set(bus, CmdEnable, 1) || !set(bus, Control, Amc))
+-            return restore() ? Issued::DefinitelyNotTriggered : Issued::Indeterminate;
+-        triggered = true;
+-        bus.write(Control, Amc | Trigger);
+-        return Issued::Yes;
++    bool retirePending(unsigned slot) override {
++        if(slot)return false;
++        raw=bus.read(wifiStatus);
++        if(!retire(bus,reader))return false;
++        response=reader.response;
++        return true;
+     }
+-
+-    bool retirePending(unsigned slot) override {
+-        if (slot)
+-            return false;
+-        raw = bus.read(wifiStatus);
+-        if (!writing) {
+-            if (!retire(bus, reader))
+-                return false;
+-            response = reader.response;
+-            return true;
+-        }
+-        if (!triggered || !(bus.read(IrqStatus) & 1) || bus.read(Status) != 1 ||
+-            bus.read(CmdEnable) != 1 || bus.read(MsgId) != wifiWriteId ||
+-            bus.read(Address) != address || bus.read(wifiData) != value ||
+-            bus.read(wifiWait) != (oldWait | 1))
+-            return false;
+-        if (!set(bus, Control, bus.read(Control) & ~Trigger) || !restore())
+-            return false;
+-        bus.write(IrqClear, 1);
+-        return !(bus.read(IrqStatus) & 1);
+-    }
+-
+     void didComplete(const Nt01Rpmh::Completion &event) override {
+         if (event.client == Nt01Rpmh::Client::Wifi && event.ticket.slot == ticket.slot &&
+             event.ticket.serial == ticket.serial)
+@@ -88,7 +50,7 @@
+ }
+ 
+ int Nt01RpmhController::qualifyWifiRails(const uint32_t *bases, int (*checkPins)()) {
+-    if (!Nt01Wifi::validAddresses(bases) || !lock)
++    if(checkPins || bases!=wifiRailBases || !Nt01Wifi::validAddresses(bases) || !lock)
+         return 1;
+     auto &gpu = coldProbes[2];
+     auto &wifi = wifiTransport;
+@@ -100,8 +62,8 @@
+     unsigned exitStage = 0, bcmError = 0, lastRaw = 0, scopePhase = 0;
+     bool borrowedParked = false;
+     uint32_t submitted = 0, retired = 0;
+-    for (unsigned attempt = 0; attempt < 300 && !prior; ++attempt) {
+-        const bool gpuReady = native_adreno_fences(&submitted, &retired) && retired != 0;
++    for (unsigned attempt = 0; attempt < 40 && !prior; ++attempt) {
++        const bool gpuReady = native_adreno_fences(&submitted, &retired) && submitted==retired && retired!=0;
+         if (auto *gate = __atomic_load_n(&bridge.gate, __ATOMIC_ACQUIRE)) {
+             IOLockLock(gate);
+             IOLockLock(lock);
+@@ -116,7 +78,7 @@
+                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+             // After reserving a parked scope, leave cannot add another BCM
+             // operation until this attempt gives the transport back.
+-            const bool stationary = exitStage || reserve;
++            const bool stationary = reserve && !exitStage;
+             ddr = stationary ? diag[1] : owner ? 0xff : 0;
+             bcm = stationary ? diag[2] : 0;
+             bcmError = stationary ? diag[14] : 0;
+@@ -152,7 +114,7 @@
+         return 2;
+     }
+ 
+-    auto transfer = [&](uint32_t addr, bool write, uint32_t &word) {
++    auto transfer = [&](uint32_t addr, uint32_t &word) {
+         IOLockLock(bridge.gate);
+         IOLockLock(lock);
+         auto status = Nt01Rpmh::Status::NotReady;
+@@ -160,12 +122,9 @@
+             __atomic_load_n(&bridge.mode, __ATOMIC_ACQUIRE) == Armed) {
+             wifi.reader = {};
+             wifi.address = addr;
+-            wifi.writing = write;
+-            wifi.value = write ? word : 0;
+             wifi.raw = 0;
+-            wifi.triggered = false;
+             __atomic_store_n(&wifi.done, 0, __ATOMIC_RELEASE);
+-            Nt01Rpmh::Command cmd{addr, wifi.value, write ? Nt01Rpmh::Operation::Write : Nt01Rpmh::Operation::Read};
++            Nt01Rpmh::Command cmd{addr, 0, Nt01Rpmh::Operation::Read};
+             status = transactions.submit(&wifi, Nt01Rpmh::Client::Wifi, &cmd, 1, wifi.ticket);
+         }
+         IOLockUnlock(lock);
+@@ -178,8 +137,7 @@
+             timeout(wifi.ticket);
+             return false;
+         }
+-        if (!write)
+-            word = wifi.response;
++        word = wifi.response;
+         return (wifi.raw & 0x10100) == 0x10100;
+     };
+ 
+@@ -189,66 +147,37 @@
+     for (unsigned rail = 0; rail < railCount && readable; ++rail) {
+         for (unsigned reg = 0; reg < registerCount && readable; ++reg) {
+             uint32_t response = 0;
+-            readable = transfer(bases[rail] + 4 * reg, false, response);
++            readable = transfer(bases[rail] + 4 * reg, response);
+             snapshot[rail][reg] = votePayload(response);
+         }
+-        kprintf("NT01_WIFI_RAIL %s addr=%05x mv=%x en=%x mode=%x ok=%u\n",
++        IOLog("[TB321FU-WCN-RAIL] %s addr=%05x mv=%x en=%x mode=%x ok=%u\n",
+                 rails[rail].name, bases[rail], snapshot[rail][Voltage],
+                 snapshot[rail][Enable], snapshot[rail][Mode], readable);
+     }
+ 
+-    Vote votes[railCount * registerCount]{};
+-    unsigned count = 0, applied = 0;
+-    int result = !readable ? 3 : !makeVotes(bases, snapshot, votes, count) ? 4 : 0;
+-    auto apply = [&](const Vote &vote, bool rollback) {
+-        const uint32_t wanted = rollback ? vote.oldValue : vote.newValue;
+-        uint32_t writeWord = wanted, readback = UINT32_MAX;
+-        const bool sent = transfer(vote.address, true, writeWord);
+-        const uint32_t writeStatus = wifi.raw;
+-        const bool read = transfer(vote.address, false, readback);
+-        if (!sent || !read || votePayload(readback) != wanted) {
+-            kprintf("NT01_WIFI_VOTE addr=%05x restore=%u sent=%u read=%u want=%08x got=%08x wr=%08x rd=%08x\n",
+-                    vote.address, rollback, sent, read, wanted, readback, writeStatus, wifi.raw);
+-            return false;
+-        }
+-        return true;
+-    };
+-    while (!result && applied < count)
+-        if (!apply(votes[applied++], false))
+-            result = 5;
+-
+-    if (!result) {
+-        IOSleep(60);
+-        if (checkPins)
+-            result = checkPins();
+-    }
+-    const int forwardResult = result;
+-    if (result != powerRestoreUncertain && result != powerRuntimeOwned) {
+-        while (applied)
+-            if (!apply(votes[--applied], true))
+-                result = 6;
+-    }
+-
++    int result=readable?0:3;
++    bool released=false;
+     IOLockLock(bridge.gate);
+     IOLockLock(lock);
+     if (transport == &wifi && !transactions.busyMask() &&
+         __atomic_load_n(&bridge.mode, __ATOMIC_ACQUIRE) == Armed) {
+         transport = prior;
++        released=true;
+         if (borrowedParked)
+             __atomic_store_n(&scopeArbitration, ScopeParked, __ATOMIC_RELEASE);
+-    } else if (!result || result == powerRuntimeOwned) {
++    } else {
+         result = 7;
+     }
+     IOLockUnlock(lock);
+     IOLockUnlock(bridge.gate);
+-    kprintf("NT01_WIFI_POWER result=%d forward=%d votes=%u raw=%08x addr=%05x\n",
+-            result, forwardResult, count, wifi.raw, wifi.address);
++    IOLog("[TB321FU-WCN-READ] result=%d released=%u raw=%x\n",result,released?1u:0u,wifi.raw);
+     return result;
+ }
+ 
+-extern "C" int nt01_wifi_qualify_rails(int (*checkPins)()) {
++extern "C" int tb321fu_wcn_query(void);
++extern "C" int tb321fu_wcn_query(void) {
+     Nt01RpmhController *controller = nullptr;
+-    for (unsigned attempt = 0; attempt < 150 && !controller; ++attempt) {
++    for (unsigned attempt = 0; attempt < 8 && !controller; ++attempt) {
+         if (__atomic_load_n(&wifiRailBasesReady, __ATOMIC_ACQUIRE))
+             controller = copyCurrentService<Nt01RpmhController>("/arm-io/nt01-rsc-drv2");
+         if (!controller)
+@@ -256,7 +185,7 @@
+     }
+     if (!controller)
+         return __atomic_load_n(&wifiRailBasesReady, __ATOMIC_ACQUIRE) ? 8 : 9;
+-    const int result = controller->qualifyWifiRails(wifiRailBases, checkPins);
++    const int result = controller->qualifyWifiRails(wifiRailBases, nullptr);
+     controller->release();
+     return result;
+ }

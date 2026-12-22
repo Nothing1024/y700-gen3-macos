@@ -1,0 +1,33 @@
+TB321FU arm64e IOWorkLoop fix: keep USB CDC-NCM, HID, and DriverKit network event sources active on eventChain.
+
+Under arm64e type-discriminated member function pointers, OSMetaClassBase::_ptmf2ptf()
+returns the shared virtual dispatch thunk for &IOEventSource::checkForWork, so
+IOWorkLoop::eventSourcePerformsWork() otherwise misclassifies non-kActive IOEventSource
+subclasses (AppleUSBNCMDataPoller, AppleUSBDeviceNCM queues, HID queues, IOUserNetwork)
+onto passiveEventChain.
+
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -708,7 +708,21 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 		result = true;
+ #if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+ 	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
+-	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
++	    inEventSource->metaCast("AppleUSBRequestCompleter") ||
++	    inEventSource->metaCast("AppleUSBNCMDataPoller") ||
++	    inEventSource->metaCast("AppleUSBDeviceNCMDataPoller") ||
++	    inEventSource->metaCast("IOHIDAsyncReportQueue") ||
++	    inEventSource->metaCast("HIDMTQueueEventSource") ||
++	    inEventSource->metaCast("IOInterruptQueueEventSource") ||
++	    inEventSource->metaCast("IOServiceStateNotificationEventSource") ||
++	    inEventSource->metaCast("IOUserNetworkRxCompletionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkRxSubmissionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkTxCompletionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkTxSubmissionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkRxCompletionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkRxSubmissionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkTxCompletionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkTxSubmissionQueueCompat")) {
+ 		result = true;
+ #endif
+ 	} else if (controlG) {

@@ -1,0 +1,21 @@
+# TB321FU (Y700 Gen 3, ZUXOS 1.5.10.184) proprietary firmware inputs for UniXNU
+# Format: <relative_path>|<sha256>|<bytes>|<source>
+
+staged/adreno/a750_aqe.fw|25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825|33176|TB321FU_ZUX_1.5.10.184 official image
+staged/adreno/a750_gmu.bin|9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72|78588|TB321FU_ZUX_1.5.10.184 official image
+staged/adreno/a750_sqe.fw|f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842|85364|TB321FU_ZUX_1.5.10.184 official image
+staged/adreno/a750_zap.mbn|1e1323537a3032be8f30129e67e1e862275395ac57df632a03559537f7de851f|12088|TB321FU_ZUX_1.5.10.184 official image
+staged/audio/aw882xx_acf.bin|e68eaaa7978fe5b1f240fe0b3e7d43faccc2d25538b8eeff53c121fef71ae915|1792|TB321FU_ZUX_1.5.10.184 official image
+staged/bluetooth/hmtbtfw20.tlv|b4e7f61e7dd090e56811860a7781ff3b0ce8e87cc0480feaab34bf4f614308c5|265528|TB321FU_ZUX_1.5.10.184 official image
+staged/bluetooth/hmtbtfw20.ver|da93f7c0867e6800e023fc3add0abfbae4e60806f42ce0b2b4037d587a450312|43|TB321FU_ZUX_1.5.10.184 official image
+staged/bluetooth/hmtnv20.b0202|34a4542487b95c7c4678ca2d80f055c4b2e2b1ef9964af675fab4d63abbf7bee|9608|TB321FU_ZUX_1.5.10.184 official image
+staged/bluetooth/hmtnv20.b104|27987b7958004701c148b57f50f351deb2f9905787709fbc3de11682cb18bb03|9589|TB321FU_ZUX_1.5.10.184 official image
+staged/novatek/novatek_ts_boe_fw.bin|9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d|196608|TB321FU_ZUX_1.5.10.184 official image
+staged/novatek/novatek_ts_csot_fw.bin|25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7|196608|TB321FU_ZUX_1.5.10.184 official image
+staged/tee/KmInstallKeybox|46251e9b96f5322784d4e0d97da1859e9162b2109f9da328407e67c9db83bff2|94264|TB321FU_ZUX_1.5.10.184 official image
+staged/tee/StoreKeybox|a9112f7f7af05a3477159b31fcc5a4da5debcc8e2b01bc5fc89e7e1c3acdec31|45168|TB321FU_ZUX_1.5.10.184 official image
+staged/tee/spu_install_keybox|9786bac644820d798f688a671bc264229a7a19639414d09a9748b3023a840eb4|98344|TB321FU_ZUX_1.5.10.184 official image
+staged/vpu/vpu33_4v.mbn|6634e073130d444dbddb3f1e8b8fcc58b001e1a57695a40d6f05c2c99103a114|2339528|TB321FU_ZUX_1.5.10.184 official image
+staged/wcn7850/Data20.msc|1e13c36f378123a36680e414a8568fd043758a6ac230be9787f4287c2b25d6dd|1246494|TB321FU_ZUX_1.5.10.184 official image
+staged/wcn7850/amss.bin|c42e06f534c07ffdaec3b265ff1e38b312741e35eb5fb21b5ca77995fab8d688|7458880|TB321FU_ZUX_1.5.10.184 official image
+staged/wcn7850/amss20.bin|bc7b810826ae5ee9f4aa962d4e144720aaf20469951946a0a57b398ca4fdbfc3|6377536|TB321FU_ZUX_1.5.10.184 official image

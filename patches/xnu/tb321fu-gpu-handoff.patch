@@ -1,0 +1,15 @@
+--- a/gfx-route-incoming.inc
++++ b/gfx-route-incoming.inc
+@@ -7,7 +7,11 @@
+     w[0]=0x47465831;w[1]=1;
+     auto reg=[&](unsigned off){return read(off);};
+     w[2]=reg(0);w[3]=reg(0x20);w[4]=reg(0x24);w[5]=reg(0x28);w[6]=reg(0x48);
+-    if(w[2]!=0x2f0406 || w[3]!=0x4c017e18 || w[4]!=0x40000016 || w[5]!=0x5511 || w[6])return;
++    // ARM IHI 0062D.c 9-197. MTCFG[20]=0 uses default attributes.
++    // Only MemAttr[19:16] differs on the two observed TB321FU handoffs.
++    // Preserve the two original values and all IRQ, ownership and repeat reads.
++    const bool accepted=w[2]==0x2e0406 || w[2]==0x2a0406 || w[2]==0x2f0406;
++    if(!accepted || w[3]!=0x4c017e18 || w[4]!=0x40000016 || w[5]!=0x5511 || w[6])return;
+     uint32_t match[24],config[24];
+     for(unsigned i=0;i<24;i++){match[i]=reg(0x800+4*i);config[i]=reg(0xc00+4*i);}
+     for(unsigned i=0;i<24;i++){

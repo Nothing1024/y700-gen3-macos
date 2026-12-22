@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Sun, 20 Dec 2026 22:50:00 +0800
+Subject: [PATCH] bsd: union-mount /private/var/ngpu/video-plugins over /System/Library/Video/Plug-Ins
+
+Exposes TB321FU's 37-line VideoToolbox XPC factory plugin (Tb321fuVideoService.bundle)
+inside /System/Library/Video/Plug-Ins using BINDM_FORCE_ROOT | BINDM_INHERIT_DEVVP
+so sandboxed Safari / Chrome (VTDecoderXPCService) select QcomIris VPU 3.3 HW decode
+while keeping all stock Apple video plugins visible underneath.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9663,6 +9663,16 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+ 	if (native_gpu_addon_stage == 5) {
+ 		native_owner_macos_gpu_shader_cache(p, scratch, native_gpu_bundle_system_view == 1);
+ 	}
++	{
++		vnode_t vp = NULLVP;
++		if (vnode_lookup("/private/var/ngpu/video-plugins/Tb321fuVideoService.bundle/Contents/Info.plist",
++		    0, &vp, vfs_context_current()) == 0) {
++			vnode_put(vp);
++			int verr = native_gpubundle_system_bind(p, scratch, "/private/var/ngpu/video-plugins",
++			    "/System/Library/Video/Plug-Ins", MNT_UNION);
++			printf("owner Data: VideoToolbox plugins over /System/Library/Video/Plug-Ins: %d\n", verr);
++		}
++	}
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);

@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Mon, 21 Dec 2026 16:12:00 +0800
+Subject: [PATCH] arm64/cpu: skip unnecessary DC CISW cache flush on coherent WFI idle
+
+On ARMv9.2 SM8650P (ARM64_BOARD_CONFIG_BCM2837), plain architectural WFI
+is a coherent clock-gating state that preserves L1D/L2 caches and SMP
+coherency. Calling platform_cache_idle_enter() -> FlushPoU_Dcache() before
+every WFI needlessly runs full set/way DC CISW + DMB/DSB (with legacy
+non-CCIDX CCSIDR_EL1 decoding), wiping hot caches on every short idle and
+burning extra interconnect/DRAM refill power. Skip it for coherent WFI.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -577,7 +577,7 @@
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 		platform_cache_idle_enter();
+ #endif
+ 

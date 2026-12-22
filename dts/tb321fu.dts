@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Lenovo Legion Y700 Gen 3 (2025 / TB321FU / kirby)
+// All addresses verified from live TB321FU (ZUXOS 1.5.10.184) live.dts, iomem.txt & xbl_config_b_fdt_0.dts.
+/dts-v1/;
+
+/ {
+    model = "Lenovo Legion Y700 Gen 3 (TB321FU / kirby)";
+    compatible = "lenovo,tb321fu", "qcom,kirby-qrd", "qcom,pineapplep", "qcom,sm8650";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    // Measured live RAM banks (16 GiB total):
+    //   Low bank:  0x80000000..0x100000000 (with Display_Reserved @ 0xd5100000 size 0x2b00000)
+    //   High bank: 0x880000000..0x8af6fffff, 0x8b0000000..0x8b8efffff, 0x8c0000000..0xbffffefff
+    wlan {
+        compatible = "qcom,wcn7850";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn7850-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <3>;
+        transport-speed = <3000000>;
+        status = "okay";
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x80000000>;
+    };
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        timebase-frequency = <19200000>;
+
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a520";
+            unixnu,cluster-type = "E";
+            reg = <0 0x0>;
+        };
+        cpu@100 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a520";
+            unixnu,cluster-type = "E";
+            reg = <0 0x100>;
+        };
+        cpu@200 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a720";
+            unixnu,cluster-type = "P";
+            reg = <0 0x200>;
+        };
+        cpu@300 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a720";
+            unixnu,cluster-type = "P";
+            reg = <0 0x300>;
+        };
+        cpu@400 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a720";
+            unixnu,cluster-type = "P";
+            reg = <0 0x400>;
+        };
+        cpu@500 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a720";
+            unixnu,cluster-type = "P";
+            reg = <0 0x500>;
+        };
+        cpu@600 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a720";
+            unixnu,cluster-type = "P";
+            reg = <0 0x600>;
+        };
+        cpu@700 {
+            device_type = "cpu";
+            compatible = "arm,cortex-x4";
+            unixnu,cluster-type = "P";
+            reg = <0 0x700>;
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 0xff08>, <1 14 0xff08>, <1 11 0xff08>, <1 12 0xff08>;
+        clock-frequency = <19200000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        splash_region: splash_region@d5100000 {
+            label = "cont_splash_region";
+            reg = <0x0 0xd5100000 0x0 0x2b00000>;
+            no-map;
+        };
+
+        ramoops@a2000000 {
+            reg = <0x0 0xa2000000 0x0 0x400000>;
+            no-map;
+        };
+
+        video_mem: video_region@9bb00000 {
+            reg = <0x0 0x9bb00000 0x0 0x00800000>;
+            no-map;
+        };
+
+        adsp_dtb_mem: adsp_dtb_region@9de80000 {
+            reg = <0x0 0x9de80000 0x0 0x00080000>;
+            no-map;
+        };
+
+        adsp_mem: adsp_region@9df00000 {
+            reg = <0x0 0x9df00000 0x0 0x04080000>;
+            no-map;
+        };
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        gic: interrupt-controller@17100000 {
+            compatible = "arm,gic-v3";
+            unixnu,adt-name = "intc";
+            reg = <0 0x17100000 0 0x10000>, <0 0x17180000 0 0x200000>;
+            redistributor-stride = <0x0 0x40000>;
+            #address-cells = <0>;
+            #interrupt-cells = <3>;
+            interrupt-controller;
+        };
+
+        ufs: ufshc@1d84000 {
+            compatible = "qcom,sm8650-ufshc";
+            unixnu,adt-name = "ufshc";
+            reg = <0 0x1d84000 0 0x3000>;
+            status = "okay";
+        };
+
+        ufsphy: phy@1d80000 {
+            compatible = "qcom,sm8650-qmp-ufs-phy";
+            unixnu,adt-name = "ufsphy";
+            reg = <0 0x1d80000 0 0x2000>;
+            status = "okay";
+        };
+
+        // Verified hardware base addresses (Stage 1+ bring-up targets):
+        //   UFS host:     0x01d84000 (size 0x3000), PHY 0x01d80000
+        //   Adreno 750v2: 0x03d00000 (size 0x40000), chipid 0x43051401, SMMU 0x03da0000
+        //   Novatek SPI:  0x00a90000 (size 0x4000), IRQ SPI 0x165, reset GPIO 161, irq GPIO 162
+        //   KTZ8866 BL:   I2C addr 0x11, hwen GPIO 87
+        //   WCN7850 PCIe: 0x01c00000 (0000:01:00.0), cnss-kiwi 0xb0000000
+        //   USB DWC3:     0x0a600000
+    };
+};

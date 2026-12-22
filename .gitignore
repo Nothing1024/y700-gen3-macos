@@ -1,0 +1,29 @@
+# Build caches, outputs, and local overrides
+.cache/
+build/
+out/
+out_images/
+local.toml
+__pycache__/
+*.pyc
+.DS_Store
+
+# Generated proprietary firmware headers (extract from your own device via proprietary-files.txt)
+package/gpu_gen/FirmwareBytes.inc
+package/gpu_gen/Nt01ZapImage.h
+
+# Disk images, IPSWs, and binary blobs (keep public VerifiedRoot macOS 27.3 policy headers)
+*.img
+*.dbr
+*.ipsw
+*.mbn
+*.fw
+*.elf
+*.tlv
+*.bin
+!scripts/policies/macos-27.3-26C5035r/App/manifest.header.bin
+!scripts/policies/macos-27.3-26C5035r/App/trusted-key.bin
+!scripts/policies/macos-27.3-26C5035r/OS/manifest.header.bin
+!scripts/policies/macos-27.3-26C5035r/OS/trusted-key.bin
+!scripts/policies/macos-27.3-26C5035r/SystemOS/manifest.header.bin
+!scripts/policies/macos-27.3-26C5035r/SystemOS/trusted-key.bin

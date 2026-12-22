@@ -1,0 +1,3 @@
+# 绕开 sm8650-common patches/xnu-12377/series 的 UTF-8 BOM 首行：逐条列同两个 SoC 补丁。
+soc:patches/xnu-12377/sm8650-platform-power.patch
+soc:patches/xnu-12377/native-smp-secondary.patch

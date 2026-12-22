@@ -1,0 +1,193 @@
+TB321FU (SM8650): dual-rail P-cluster scheduler policy + native LSE atomics:
+- Prefer Cortex-X4 Prime core (CPU 7, 3.30 GHz, 2 MiB L2 on VDD_APC1) for
+  compute/high-priority 1T threads (sched_pri >= 31) while cool (tb321fu_prime_hot == 0),
+  avoiding unnecessary X4 wakeups for trivial background threads.
+- When X4 approaches its 95 C VDD_APC1 LMh cliff (tb321fu_prime_hot != 0), ACTIVELY
+  evict and avoid CPU 7 in favor of cool independent-rail d3 cores (CPU 2..4, 3.15 GHz
+  on VDD_APC2) so sustained 1T workloads never stay trapped at 1.48-2.10 GHz on X4.
+- Prefer independent-rail d3 (CPU 2..4) ahead of shared-rail d1 (CPU 5..6, VDD_APC1)
+  on PSET_AMP_P idle selections so 1T-hot and 2T-4T workloads do not pile onto VDD_APC1.
+- Enable native ARMv8.1 LSE atomics whenever __ARM_FEATURE_ATOMICS is active.
+
+--- a/libkern/os/atomic_private.h
++++ b/libkern/os/atomic_private.h
+@@ -148,7 +148,7 @@
+  * @discussion
+  * OS_ATOMIC_USE_LLSC implies OS_ATOMIC_HAS_LLSC.
+  */
+-#if defined(__arm64__) && defined(__ARM_ARCH_8_2__)
++#if defined(__arm64__) && (defined(__ARM_ARCH_8_2__) || defined(__ARM_FEATURE_ATOMICS))
+ #define OS_ATOMIC_USE_LLSC  0
+ #else
+ #define OS_ATOMIC_USE_LLSC  OS_ATOMIC_HAS_LLSC
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -5463,7 +5463,16 @@
+ 	thread->th_expired_quantum_on_higher_core = false;
+ 	return new_count;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++extern volatile uint32_t tb321fu_prime_hot __attribute__((weak_import));
++static inline bool
++tb321fu_clutch_prefer_prime(void)
++{
++	return !(&tb321fu_prime_hot && __atomic_load_n(&tb321fu_prime_hot, __ATOMIC_RELAXED) != 0);
++}
++#endif
++
+ /*
+  * sched_edge_thread_avoid_processor()
+  *
+@@ -5668,6 +5677,25 @@
+ 	 * A migration is only recommended if there's also an idle core available that needn't be avoided.
+ 	 */
+ 	if (reason & AST_QUANTUM) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++		if (processor->processor_set->pset_type == PSET_AMP_P &&
++		    thread->sched_pri < BASEPRI_RTQUEUES) {
++			uint64_t p_idle = processor->processor_set->cpu_state_map[PROCESSOR_IDLE] &
++			    processor->processor_set->recommended_bitmask;
++			if (tb321fu_clutch_prefer_prime()) {
++				if (processor->cpu_id != 7 && thread->sched_pri >= 31 &&
++				    (p_idle & (1ULL << 7)) != 0) {
++					return true;
++				}
++			} else {
++				/* X4 hot/LMh-clamped: actively evict CPU 7 onto cool independent-rail d3 (CPU 2..4). */
++				if (processor->cpu_id == 7 &&
++				    (p_idle & ((1ULL << 2) | (1ULL << 3) | (1ULL << 4))) != 0) {
++					return true;
++				}
++			}
++		}
++#endif
+ 		if (bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id)) {
+ 			uint64_t non_avoided_idle_primary_map = processor->processor_set->cpu_state_map[PROCESSOR_IDLE] & processor->processor_set->recommended_bitmask & ~processor->processor_set->perfcontrol_cpu_migration_bitmask;
+ 			if (non_avoided_idle_primary_map != 0) {
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2433,6 +2433,27 @@
+  *
+  *	May select the current thread, which must be locked.
+  */
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++extern volatile uint32_t tb321fu_prime_hot __attribute__((weak_import));
++static inline bool
++tb321fu_prim_prefer_prime(void)
++{
++	return !(&tb321fu_prime_hot && __atomic_load_n(&tb321fu_prime_hot, __ATOMIC_RELAXED) != 0);
++}
++static inline int
++tb321fu_pick_p_core(uint64_t map, bool prefer_prime, int sched_pri)
++{
++	if (prefer_prime && sched_pri >= 31 && (map & (1ULL << 7)) != 0) {
++		return 7;
++	}
++	uint64_t d3_map = map & ((1ULL << 2) | (1ULL << 3) | (1ULL << 4));
++	if (d3_map != 0) {
++		return lsb_first(d3_map);
++	}
++	return lsb_first(map);
++}
++#endif
++
+ static thread_t
+ thread_select(thread_t          thread,
+     processor_t       processor,
+@@ -2818,6 +2839,23 @@
+ 
+ 		processor->deadline = RT_DEADLINE_NONE;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++		/*
++		 * TB321FU (SM8650): when an A720 P-core (CPU 2..6) just avoided/idled so a
++		 * sole runnable thread was dispatched to Cortex-X4 Prime (CPU 7), do not
++		 * immediately snatch that thread back before CPU 7 wakes from its IPI.
++		 */
++		if (tb321fu_prim_prefer_prime() &&
++		    !current_thread_can_keep_running &&
++		    pset->pset_type == PSET_AMP_P &&
++		    processor->cpu_id != 7 &&
++		    !SCHED(processor_bound_count)(processor) &&
++		    SCHED(processor_runq_count)(processor) == 1 &&
++		    (pset->cpu_state_map[PROCESSOR_DISPATCHING] & pset->recommended_bitmask & (1ULL << 7)) != 0) {
++			break;
++		}
++#endif
++
+ 		/* No RT threads, so let's look at the regular threads. */
+ 		if ((new_thread = SCHED(choose_thread)(processor, MINPRI, current_thread_can_keep_running ? thread : THREAD_NULL, *reason)) != THREAD_NULL) {
+ 			if (new_thread != thread) {
+@@ -5139,6 +5177,23 @@
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+ 					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++					if (pset->pset_type == PSET_AMP_P && thread->sched_pri < BASEPRI_RTQUEUES) {
++						if (tb321fu_prim_prefer_prime()) {
++							if (processor->cpu_id != 7 && thread->sched_pri >= 31 &&
++							    (idle_map & (1ULL << 7)) != 0) {
++								processor = PROCESSOR_NULL;
++								break;
++							}
++						} else {
++							if (processor->cpu_id == 7 &&
++							    (idle_map & ((1ULL << 2) | (1ULL << 3) | (1ULL << 4))) != 0) {
++								processor = PROCESSOR_NULL;
++								break;
++							}
++						}
++					}
++#endif
+ 					/*
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
+@@ -5219,10 +5274,16 @@
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++		int cpuid = (pset->pset_type == PSET_AMP_P)
++		    ? tb321fu_pick_p_core(preferred_idle_map, tb321fu_prim_prefer_prime(), thread->sched_pri)
++		    : lsb_first(preferred_idle_map);
++#else
+ 		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(preferred_idle_map);
+ 		}
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5234,10 +5295,16 @@
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++			cpuid = (pset->pset_type == PSET_AMP_P)
++			    ? tb321fu_pick_p_core(non_avoided_idle_map, tb321fu_prim_prefer_prime(), thread->sched_pri)
++			    : lsb_first(non_avoided_idle_map);
++#else
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+ 			}
++#endif
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5248,7 +5315,13 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++		cpuid = (pset->pset_type == PSET_AMP_P)
++		    ? tb321fu_pick_p_core(idle_map, tb321fu_prim_prefer_prime(), thread->sched_pri)
++		    : lsb_first(idle_map);
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;

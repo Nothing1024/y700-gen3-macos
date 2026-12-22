@@ -1,0 +1,28 @@
+# TB321FU macOS 27.3 (26C5035r) arm64e kernel defconfig（--os macos-27）
+# 对照 profiles/os/macos-27.3-26C5035r 与 UniXNU-sheng/configs/sheng_macos_defconfig。
+# [os] arch=arm64e（原生 4 KiB 页）, target=macosx => XNU_TARGET_OS_OSX, xnu 12377.121.6：由 profile 提供。
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_DT_PANIC_REGION=y
+# arm64e storage runtime: source-built IOBlockStorageDevice + TB321FU hard-locked ShengUfs.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+# macOS 数据卷 UUID：make-macos-data-seed.py 生成 seed 后由 unixnu runtime bind_seed 改写为 seed 的 UUID。
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="AAE66178-60A1-48DC-A0E7-A5579A5E11E0"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/tb321fu-source-storage/libTbSourceStorage.a -Wl,-force_load,{tree}/build/tb321fu-stage3b/libTb321fuStage3B.a"
+# Stage 4B: SM8650 Adreno 750v2 (0x43051401) GPU + GMU + HWSCHED + AGXAccelerator
+CONFIG_XNU_NATIVE_ADRENO=y

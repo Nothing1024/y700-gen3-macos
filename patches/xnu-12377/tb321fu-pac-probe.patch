@@ -1,0 +1,125 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -340,6 +340,101 @@
+ #endif /* defined(HAS_APPLE_PAC) */
+ }
+ 
++
++#if defined(__arm64__)
++/*
++ * TB321FU arm64e gate-1 probe (boot arg tb321fu-pac-probe=1). On every CPU it
++ * reads ID_AA64ISAR1_EL1/ID_AA64ISAR2_EL1, writes and reads back the five EL1
++ * key pairs, and checks a PACIA/AUTIA round trip with the current key set.
++ * It never changes the key set left behind: every register is restored.
++ */
++extern void tb321fu_ramoops_puts(const char *s);
++struct tb321fu_pac_probe_result {
++	uint64_t isar1;
++	uint64_t isar2;
++	uint32_t keys;
++	uint32_t pacia;
++	uint32_t autia;
++};
++struct tb321fu_pac_probe_result tb321fu_pac_probe_results[8];
++volatile uint32_t tb321fu_pac_probe_seen_mask = 0;
++static int tb321fu_pac_probe_armed = -1;
++
++static int
++tb321fu_pac_probe_keys(uint32_t cpu)
++{
++	uint32_t mask = 0;
++#define TB321FU_PAC_KEY_TEST(NAME, BIT) do { \
++	uint64_t lo, hi, nlo, nhi; \
++	uint64_t tlo = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(cpu) << 8) ^ (uint64_t)(BIT); \
++	uint64_t thi = 0xbf58476d1ce4e5b9ULL ^ ((uint64_t)(cpu) << 16); \
++	__asm__ volatile("mrs %0, " #NAME "Lo_EL1" : "=r"(lo)); \
++	__asm__ volatile("mrs %0, " #NAME "Hi_EL1" : "=r"(hi)); \
++	__asm__ volatile("msr " #NAME "Lo_EL1, %0" :: "r"(tlo)); \
++	__asm__ volatile("msr " #NAME "Hi_EL1, %0" :: "r"(thi)); \
++	__asm__ volatile("isb sy" ::: "memory"); \
++	__asm__ volatile("mrs %0, " #NAME "Lo_EL1" : "=r"(nlo)); \
++	__asm__ volatile("mrs %0, " #NAME "Hi_EL1" : "=r"(nhi)); \
++	if (nlo == tlo && nhi == thi) { mask |= (1U << (BIT)); } \
++	__asm__ volatile("msr " #NAME "Lo_EL1, %0" :: "r"(lo)); \
++	__asm__ volatile("msr " #NAME "Hi_EL1, %0" :: "r"(hi)); \
++	__asm__ volatile("isb sy" ::: "memory"); \
++} while (0)
++	TB321FU_PAC_KEY_TEST(APIAKey, 0);
++	TB321FU_PAC_KEY_TEST(APIBKey, 1);
++	TB321FU_PAC_KEY_TEST(APDAKey, 2);
++	TB321FU_PAC_KEY_TEST(APDBKey, 3);
++	TB321FU_PAC_KEY_TEST(APGAKey, 4);
++#undef TB321FU_PAC_KEY_TEST
++	return (int)mask;
++}
++
++static int
++tb321fu_pac_probe_roundtrip(uint32_t *pacia, uint32_t *autia)
++{
++	uint64_t value, original, modifier = 0;
++	original = (uint64_t)(uintptr_t)&value;
++	value = original;
++	__asm__ volatile("pacia %0, %1" : "+r"(value) : "r"(modifier));
++	*pacia = (value != original);
++	__asm__ volatile("autia %0, %1" : "+r"(value) : "r"(modifier));
++	*autia = (value == original);
++	return (*pacia && *autia);
++}
++
++static void
++tb321fu_pac_probe_run(void)
++{
++	uint32_t cpu = (uint32_t)cpu_number();
++	uint64_t isar1, isar2;
++	uint32_t keys, pacia = 0, autia = 0;
++	char line[160];
++	if (tb321fu_pac_probe_armed < 0) {
++		int probe = 0;
++		PE_parse_boot_argn("tb321fu-pac-probe", &probe, sizeof(probe));
++		tb321fu_pac_probe_armed = probe ? 1 : 0;
++	}
++	if (!tb321fu_pac_probe_armed || cpu >= 8) {
++		return;
++	}
++	__asm__ volatile("mrs %0, ID_AA64ISAR1_EL1" : "=r"(isar1));
++	__asm__ volatile("mrs %0, ID_AA64ISAR2_EL1" : "=r"(isar2));
++	keys = (uint32_t)tb321fu_pac_probe_keys(cpu);
++	(void)tb321fu_pac_probe_roundtrip(&pacia, &autia);
++	tb321fu_pac_probe_results[cpu].isar1 = isar1;
++	tb321fu_pac_probe_results[cpu].isar2 = isar2;
++	tb321fu_pac_probe_results[cpu].keys = keys;
++	tb321fu_pac_probe_results[cpu].pacia = pacia;
++	tb321fu_pac_probe_results[cpu].autia = autia;
++	__atomic_fetch_or(&tb321fu_pac_probe_seen_mask, (1U << cpu), __ATOMIC_ACQ_REL);
++	snprintf(line, sizeof(line),
++	    "PAC-PROBE cpu=%u isar1=0x%016llx isar2=0x%016llx keys=0x%02x pacia=%u autia=%u\n",
++	    cpu, (unsigned long long)isar1, (unsigned long long)isar2, keys, pacia, autia);
++	tb321fu_ramoops_puts(line);
++	kprintf("%s", line);
++}
++#endif /* __arm64__ */
++
+ /*
+  *		Routine:		arm_init
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+@@ -678,6 +773,9 @@
+ #endif /* KPERF */
+ 
+ 	PE_init_cpu();
++#if defined(__arm64__)
++	tb321fu_pac_probe_run();
++#endif
+ #if __arm64__
+ 	apt_msg_init();
+ 	apt_msg_init_cpu();
+@@ -803,6 +901,9 @@
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++#if defined(__arm64__)
++	tb321fu_pac_probe_run();
++#endif
+ #if __arm64__
+ 	apt_msg_init_cpu();
+ #endif
