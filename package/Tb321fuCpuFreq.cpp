@@ -24,6 +24,7 @@ extern "C" {
 extern uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint32_t nt01_gpu_published __attribute__((weak_import));
+extern void tb321fu_dpu_power_apply_ddr_floor(void) __attribute__((weak_import));
 volatile uint32_t tb321fu_prime_hot = 0u;
 }
 
@@ -148,6 +149,7 @@ void setCpuDdrLevel(unsigned level) {
     if (sGpuPower > 0) {
         if (!(&nt01_gpu_published) || __atomic_load_n(&nt01_gpu_published, __ATOMIC_ACQUIRE) == 0u) return;
     }
+    if (&tb321fu_dpu_power_apply_ddr_floor) tb321fu_dpu_power_apply_ddr_floor();
     if (level >= kDdrLevels) level = kDdrLevels - 1u;
     if (level == gDdr.curLevel) return;
     uint32_t vals[3] = { gDdr.words[level][0], gDdr.words[level][1], gDdr.words[level][2] };

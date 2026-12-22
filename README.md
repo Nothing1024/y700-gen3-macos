@@ -218,10 +218,10 @@ python3 scripts/tb321fu-diag.py screenshot /tmp/screen.png
 
 ## 已知问题与后续计划
 
-- **待下次上机验证的最新修复（代码已合入并编译通过，尚未上机实测）**：
-  - `Metal2Adreno`：禁用存在竞态的 `WebKit.GPU` `xproc_ubwc` 路径（修复 Safari 闪烁）、为双平面视频 `IOSurface`（`420v`/`420f`/`x420`/`xf20`）增加命令级引用计数（修复视频广告抽搐）
-  - `Adreno 750`：增加 `IOSimpleLock` 引用计数 `gxKeepaliveAcquire/Release` 与 DCVS `autoIfpcPause`（高负载期间保持供电，空闲 400 ms 后自动释放进入 0 V IFPC）
-  - `Tb321fuDpuPower`：增加 `MC0`/`SH0` `2500 MB/s` DDR 显示带宽底线与 `MDP_INTF_1` 硬件欠载（underrun）遥测计数
+- **已实机验收的最新修复（2026-12-22）**：
+  - `Metal2Adreno`：禁用存在竞态的 `WebKit.GPU` `xproc_ubwc` 路径（消除 Safari 网页闪屏）、为双平面视频 `IOSurface`（`420v`/`420f`/`x420`/`xf20`）增加命令级引用计数并修正 NV12 DMA 同步（消除视频与广告抽搐）
+  - `Adreno 750`：增加 `IOSimpleLock` 引用计数 `gxKeepaliveAcquire/Release` 与 DCVS `autoIfpcPause`（120 Hz 视频/滚动期间保持供电零 IFPC 抖动，空闲 400 ms 后自动释放回落 0 V IFPC）
+  - `Tb321fuDpuPower` + `PadRpmhVote`：修正 SM8650 BCM `VOTE_X`/`VOTE_Y` 位域与聚合顺序，将 `MC0`/`SH0` `2500 MB/s` 显示 DDR 底线延后至 `nt01_gpu_published == 1` 后生效（避免提前覆盖 UEFI 峰值投票阻塞 GPU `enterBcmLease()`），并输出 `MDP_INTF_1` 帧计数与状态遥测
 - **已知限制**：
   - 蓝牙设备连接/音频稳定性待修复
   - 尚未支持原生 16 KiB 页（`R7-16K`）、系统休眠唤醒、麦克风、摄像头与 USB-C DP AltMode

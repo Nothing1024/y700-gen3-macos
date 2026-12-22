@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 void tb321fu_dpu_power_init(void);
+void tb321fu_dpu_power_apply_ddr_floor(void);
 bool tb321fu_dpu_power_holds_mmcx(void);
 unsigned tb321fu_dpu_power_report(char *dst, size_t cap);
 

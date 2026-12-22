@@ -135,15 +135,18 @@ static uint32_t mergeBcmLocked(const TrackedRes &r, uint32_t commitBit) {
         const uint32_t w = r.votes[c];
         if (!(w & (1u << 29))) continue;
         anyValid = true;
-        const uint32_t x = w & 0x3fffu;
-        sumX = (r.addr == 0x50068u) ? (sumX | x) : (sumX + x);
-        const uint32_t y = (w >> 14) & 0x3fffu;
-        if (y > maxY) maxY = y;
+        // SM8650 BCM TCS layout (matches Nt01DdrLease & Linux bcm-voter):
+        //   bits[27:14] = VOTE_X (AB/avg, summed across clients)
+        //   bits[13:0]  = VOTE_Y (IB/peak, maxed across clients; bitmask OR for ACV 0x50068)
+        const uint32_t y = w & 0x3fffu;
+        const uint32_t x = (w >> 14) & 0x3fffu;
+        sumX += x;
+        maxY = (r.addr == 0x50068u) ? (maxY | y) : ((y > maxY) ? y : maxY);
     }
     if (!anyValid) return commitBit;
     if (sumX > 0x3fffu) sumX = 0x3fffu;
     if (maxY > 0x3fffu) maxY = 0x3fffu;
-    return commitBit | (1u << 29) | (maxY << 14) | sumX;
+    return commitBit | (1u << 29) | (sumX << 14) | maxY;
 }
 
 static uint32_t mergeArcLocked(const TrackedRes &r) {
@@ -245,7 +248,7 @@ extern "C" uint32_t opd2404_rpmh_encode_bcm(const Opd2404RpmhInfo *info, uint64_
     };
     const uint32_t x = toVote(abKbps);
     const uint32_t y = toVote(ibKbps);
-    return word | (1u << 29) | (y << 14) | x;
+    return word | (1u << 29) | (x << 14) | y;
 }
 
 extern "C" bool opd2404_rpmh_send(unsigned client, const uint32_t *addrs, const uint32_t *vals,

@@ -66,6 +66,8 @@ static uint32_t gMmcxIdx = 0;
 static uint32_t gMxIdx = 0;
 static uint32_t gDdrFloorOk = 0;
 static int32_t gErr = 0;
+static Opd2404RpmhInfo gMc0{};
+static Opd2404RpmhInfo gSh0{};
 static MmioWin gIntf1{};
 
 static inline uint32_t rd32(volatile uint32_t *base, uint32_t off) {
@@ -227,7 +229,6 @@ static unsigned oppIndexForKhz(uint32_t khz) {
 
 static bool voteDpuRpmh(const Opd2404RpmhInfo &mmcx, const Opd2404RpmhInfo &mx,
                         const Opd2404RpmhInfo &mm0, const Opd2404RpmhInfo &mm1,
-                        const Opd2404RpmhInfo &mc0, const Opd2404RpmhInfo &sh0,
                         unsigned oppIdx, uint32_t *outMmcxIdx = nullptr, uint32_t *outMxIdx = nullptr) {
     const MdpOpp &o = kOpps[oppIdx];
     const uint32_t mmcxIdx = opd2404_rpmh_arc_index(&mmcx, o.corner);
@@ -243,16 +244,6 @@ static bool voteDpuRpmh(const Opd2404RpmhInfo &mmcx, const Opd2404RpmhInfo &mx,
     if (ok) {
         if (outMmcxIdx) *outMmcxIdx = mmcxIdx;
         if (outMxIdx) *outMxIdx = mxIdx;
-        if (mc0.address && sh0.address) {
-            const uint32_t dAddrs[2] = { mc0.address, sh0.address };
-            const uint32_t dVals[2] = {
-                opd2404_rpmh_encode_bcm(&mc0, 0u, o.ddrKbps, 4u, true),
-                opd2404_rpmh_encode_bcm(&sh0, 0u, o.ddrKbps, 16u, true),
-            };
-            if (opd2404_rpmh_send(OPD2404_RPMH_CLIENT_DPU, dAddrs, dVals, 2u)) {
-                gDdrFloorOk = 1u;
-            }
-        }
     }
     return ok;
 }
@@ -289,7 +280,7 @@ extern "C" void tb321fu_dpu_power_init(void) {
     const unsigned curIdx = bootKhz ? oppIndexForKhz(bootKhz) : (kOppCount - 1u);
     const unsigned peakIdx = (curIdx > kTargetOpp) ? curIdx : kTargetOpp;
 
-    Opd2404RpmhInfo mmcx{}, mx{}, mm0{}, mm1{}, mc0{}, sh0{};
+    Opd2404RpmhInfo mmcx{}, mx{}, mm0{}, mm1{};
     if (!opd2404_rpmh_lookup("mmcx.lvl", &mmcx) ||
         !opd2404_rpmh_lookup("mx.lvl", &mx) ||
         !opd2404_rpmh_lookup("MM0", &mm0) ||
@@ -299,12 +290,14 @@ extern "C" void tb321fu_dpu_power_init(void) {
         IOLog("TB321FU_DPU_PWR rpmh_lookup_fail\n");
         return;
     }
-    (void)opd2404_rpmh_lookup("MC0", &mc0);
-    (void)opd2404_rpmh_lookup("SH0", &sh0);
+    // Cache MC0/SH0 descriptors for deferred post-GPU display DDR floor (never write DRV2 MC0/SH0
+    // before Adreno GPU completes Nt01RpmhController::enterBcmLease(), which checks UEFI's peak vote).
+    (void)opd2404_rpmh_lookup("MC0", &gMc0);
+    (void)opd2404_rpmh_lookup("SH0", &gSh0);
 
     // Step 1: Seed DPU RPMh vote at >= current clock requirement BEFORE touching PLLs.
     uint32_t mIdx = 0u, xIdx = 0u;
-    if (!voteDpuRpmh(mmcx, mx, mm0, mm1, mc0, sh0, peakIdx, &mIdx, &xIdx)) {
+    if (!voteDpuRpmh(mmcx, mx, mm0, mm1, peakIdx, &mIdx, &xIdx)) {
         unmapWin(gcc); unmapWin(cc);
         gErr = -4;
         IOLog("TB321FU_DPU_PWR rpmh_seed_fail peak=%u\n", peakIdx);
@@ -352,8 +345,9 @@ extern "C" void tb321fu_dpu_power_init(void) {
         return;
     }
 
-    // Step 3: Drop DPU RPMh vote to SVS (128) & MM0/MM1 = 3000/6000 MB/s + MC0/SH0 = 2500 MB/s display floor.
-    if (!voteDpuRpmh(mmcx, mx, mm0, mm1, mc0, sh0, kTargetOpp, &mIdx, &xIdx)) {
+    // Step 3: Drop DPU RPMh vote to SVS (128) & MM0/MM1 = 3000/6000 MB/s.
+    // MC0/SH0 display DDR floor is applied later by tb321fu_dpu_power_apply_ddr_floor() once GPU is published.
+    if (!voteDpuRpmh(mmcx, mx, mm0, mm1, kTargetOpp, &mIdx, &xIdx)) {
         gCurOpp = peakIdx;
         gMmcxIdx = mIdx;
         gMxIdx = xIdx;
@@ -373,6 +367,24 @@ extern "C" void tb321fu_dpu_power_init(void) {
           bootKhz, afterKhz, kTargetOpp, mIdx, xIdx, gDdrFloorOk);
 }
 
+extern "C" void tb321fu_dpu_power_apply_ddr_floor(void) {
+    if (!__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gDdrFloorOk, __ATOMIC_ACQUIRE) != 0u ||
+        !gMc0.address || !gSh0.address) {
+        return;
+    }
+    const MdpOpp &o = kOpps[kTargetOpp];
+    const uint32_t dAddrs[2] = { gMc0.address, gSh0.address };
+    const uint32_t dVals[2] = {
+        opd2404_rpmh_encode_bcm(&gMc0, o.ddrKbps / 2u, o.ddrKbps, 4u, true),
+        opd2404_rpmh_encode_bcm(&gSh0, o.ddrKbps / 2u, o.ddrKbps, 16u, true),
+    };
+    if (opd2404_rpmh_send(OPD2404_RPMH_CLIENT_DPU, dAddrs, dVals, 2u)) {
+        __atomic_store_n(&gDdrFloorOk, 1u, __ATOMIC_RELEASE);
+        IOLog("TB321FU_DPU_PWR ddr_floor ok mc0=0x%x sh0=0x%x\n", dVals[0], dVals[1]);
+    }
+}
+
 extern "C" bool tb321fu_dpu_power_holds_mmcx(void) {
     return __atomic_load_n(&gHoldsMmcx, __ATOMIC_ACQUIRE) != 0u;
 }
@@ -380,11 +392,13 @@ extern "C" bool tb321fu_dpu_power_holds_mmcx(void) {
 extern "C" unsigned tb321fu_dpu_power_report(char *dst, size_t cap) {
     if (!dst || cap < 32u) return 0u;
     const uint32_t fc = gIntf1.va ? rd32(gIntf1.va, 0x0acu) : 0u;
-    const uint32_t ur = gIntf1.va ? rd32(gIntf1.va, 0x268u) : 0u;
+    const uint32_t intr = gIntf1.va ? rd32(gIntf1.va, 0x1c4u) : 0u;
+    const uint32_t st = gIntf1.va ? rd32(gIntf1.va, 0x26cu) : 0u;
     const int n = snprintf(dst, cap,
-        "TB321FU dpu-power: ready=%u holds_mmcx=%u boot_khz=%u cur_khz=%u opp=%u mmcx_idx=%u mx_idx=%u ddr_floor=%u fc=%u underrun=%u err=%d\n",
+        "TB321FU dpu-power: ready=%u holds_mmcx=%u boot_khz=%u cur_khz=%u opp=%u mmcx_idx=%u mx_idx=%u ddr_floor=%u fc=%u st=0x%x intr=0x%x err=%d\n",
         __atomic_load_n(&gReady, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gHoldsMmcx, __ATOMIC_ACQUIRE),
-        gBootKhz, gCurKhz, gCurOpp, gMmcxIdx, gMxIdx, gDdrFloorOk, fc, ur, gErr);
+        gBootKhz, gCurKhz, gCurOpp, gMmcxIdx, gMxIdx,
+        __atomic_load_n(&gDdrFloorOk, __ATOMIC_ACQUIRE), fc, st, intr, gErr);
     return (n > 0) ? (static_cast<size_t>(n) < cap ? static_cast<unsigned>(n) : static_cast<unsigned>(cap - 1u)) : 0u;
 }
