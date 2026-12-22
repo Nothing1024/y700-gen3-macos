@@ -9,6 +9,14 @@
 
 ---
 
+## 真机实拍截图
+
+| macOS 27.3 桌面与悬浮软键盘（无刘海 1:1 渲染） | Cinebench R23 原生多核实测（3,067 pts） |
+|---|---|
+| ![TB321FU macOS 27.3 桌面](docs/images/desktop-macos27.png) | ![TB321FU Cinebench R23 跑分](docs/images/cinebench-r23-mc.png) |
+
+---
+
 ## 硬件平台规格
 
 | 项目 | 规格 |
@@ -64,13 +72,34 @@
 
 ### 基准跑分（真机实测）
 
+#### CPU / 综合基准
+
+| 测试项 | 单核（Single-Core） | 多核（Multi-Core） | 备注 |
+|---|---|---|---|
+| **Geekbench 6.7.3 CPU** | **1,366**（Int 1,376 / FP 1,349） | **4,214**（Int 4,009 / FP 4,622） | R5 实测；R6 温控收敛态 **1,310 / 4,032**（全程 94.3% 时间 GPU IFPC 掉电，电池 30.9 → 32.9 °C） |
+| **Cinebench R23** | **808 pts** | **3,067 pts** | macOS 27.3 原生运行（见上方截图） |
+| **7-Zip (`7zz b`, R7)** | **7,258 MIPS**（`3,050 MHz`） | **34,905 MIPS**（8T 持续 `2,753 MHz`） | ARMv8.5-A CRYPTO/AES/SHA 指令启用 |
+| **`tb321fu-bench` CPU FP32** | **52.17 GFLOPS** | **288.74**（6P）/ **309.68 GFLOPS**（8T） | FP64：单核 `27.69` / 8T `164.68 GFLOPS` |
+| **`tb321fu-bench` CoreCrypto** | AES-256：**1,235 MB/s** | SHA-256：**1,858 MB/s** | zlib6：`61 MB/s` |
+| **STREAM DRAM 带宽** | **35.47 GB/s** | **43.97 GB/s**（8T Copy） | 12 GiB 可用 LPDDR5X |
+
+#### GPU（Adreno 750v2 + Metal2Adreno）
+
 | 测试项 | 实测结果 | 备注 |
 |---|---|---|
-| `tb321fu-bench` CPU FP32 | 单核 **52.17 GFLOPS** / 6 大核 **288.74 GFLOPS** / 全核 **309.68 GFLOPS** | 含 Prime X4 LSE 优化 |
-| `tb321fu-bench` STREAM DRAM | 单核 **35.47 GB/s** / 8 核 Copy **43.97 GB/s** | LPDDR5X |
-| **7-Zip (`7zz b`)** | 单核 **7,258 MIPS** / 多核 **34,905 MIPS** | 持续频率 `2,753 MHz` |
-| **GPU 3D (`1600×2560`, Metal2Adreno)** | 平均 **543.02 FPS**（峰值 **583.8 FPS**） | 30s 3D+CPU 联合烤机持续度 **81.1%**（GPU `88–89.2 °C`，温控介入正常） |
-| **Geekbench 6 CPU** | 16/16 单核 + 16/16 多核完整跑通 | 全程 `94.3%` 时间保持 GPU GX IFPC 掉电，电池 `30.9 → 32.9 °C` |
+| **Compute 算力** | FP16：**1,392.6 GFLOPS** / FP32：**362.8 GFLOPS** | `903 MHz` OPP + LLCC |
+| **GPU 显存带宽** | **45.79 GB/s**（`f4-shr`） | `f4-priv 45.54 GB/s` / `h4-priv 45.32 GB/s` |
+| **1600×2560 3D 光栅化** | 平均 **543.02 FPS**（峰值 **583.8 FPS**） | `p50 = 4.53 ms`，`p99 = 7.14 ms`（72.6k tris） |
+| **30s GPU+CPU 联合烤机** | 持续性能保持 **81.1%**（`455.8 → 369.6 FPS`） | GPU 稳态 `88.0–89.2 °C`，电池 `28.7 → 29.7 °C`，四层温控保护生效 |
+
+#### 存储（UFS 4.0，`fio` Direct I/O，APFS Data 卷）
+
+| 测试项 | 读取（Read） | 写入（Write） |
+|---|---|---|
+| **顺序 1 MiB Q8 (`SEQ1M_Q8`)** | **3,141.1 MiB/s**（`3,294 MB/s`） | **2,797.8 MiB/s**（`2,934 MB/s`） |
+| **顺序 1 MiB Q1 (`SEQ1M_Q1`)** | **1,137.4 MiB/s** | **890.0 MiB/s** |
+| **随机 4 KiB Q64 (`RND4K_Q64`)** | **178.4 MiB/s**（`45,671 IOPS`） | **34.4 MiB/s**（`8,813 IOPS`） |
+| **随机 4 KiB Q1 (`RND4K_Q1`)** | **15.5 MiB/s**（`3,976 IOPS`） | **21.9 MiB/s**（`5,619 IOPS`） |
 
 ---
 
