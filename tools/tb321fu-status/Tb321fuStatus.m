@@ -15,6 +15,7 @@
 #import <mach/mach.h>
 #import <sys/mount.h>
 #import <sys/sysctl.h>
+#import <errno.h>
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <net/if_dl.h>
@@ -48,6 +49,8 @@ typedef struct {
     double d0C, d1C, d2C, d3C, gpuC;
     int gpuMHz;
     double diskFreeGiB, diskTotalGiB;
+    char buildId[48];
+    char metalPlugin[48];
 } TbMetrics;
 
 static BOOL readSysctlString(const char *name, char *buf, size_t cap) {
@@ -97,25 +100,63 @@ static void readBattery(TbMetrics *m) {
     IOObjectRelease(svc);
 }
 
-static void readPerfDetail(TbMetrics *m) {
-    char buf[8192] = {};
-    if (!readSysctlString("kern.tb321fu.perf", buf, sizeof(buf))) return;
-    const char *p = NULL;
-    if ((p = strstr(buf, "d0(cpus=")) && (p = strstr(p, "state="))) m->d0MHz = strtod(p + 6, NULL);
-    if ((p = strstr(buf, "d1(cpus=")) && (p = strstr(p, "state="))) m->d1MHz = strtod(p + 6, NULL);
-    if ((p = strstr(buf, "d2(cpus=")) && (p = strstr(p, "state="))) m->d2MHz = strtod(p + 6, NULL);
-    if ((p = strstr(buf, "d3(cpus=")) && (p = strstr(p, "state="))) m->d3MHz = strtod(p + 6, NULL);
-    if ((p = strstr(buf, "TB321FU thermal:"))) {
-        const char *q;
-        if ((q = strstr(p, "d0="))) m->d0C = strtod(q + 3, NULL);
-        if ((q = strstr(p, "d1="))) m->d1C = strtod(q + 3, NULL);
-        if ((q = strstr(p, "d2="))) m->d2C = strtod(q + 3, NULL);
-        if ((q = strstr(p, "d3="))) m->d3C = strtod(q + 3, NULL);
-        if ((q = strstr(p, "gpu="))) m->gpuC = strtod(q + 4, NULL);
+static char *readSysctlStringAlloc(const char *name) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t len = 0;
+        if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0 || len > (128u << 10)) {
+            return NULL;
+        }
+        size_t cap = len + 4096u;
+        if (cap > (192u << 10)) cap = (192u << 10);
+        char *buf = (char *)calloc(1, cap + 1);
+        if (!buf) return NULL;
+        size_t actual = cap;
+        if (sysctlbyname(name, buf, &actual, NULL, 0) == 0) {
+            if (actual > cap) actual = cap;
+            buf[actual] = '\0';
+            return buf;
+        }
+        int err = errno;
+        free(buf);
+        if (err != ENOMEM) return NULL;
     }
-    if ((p = strstr(buf, "TB321FU gpu-dcvs:"))) {
-        const char *lp = strchr(p, '(');
-        if (lp) m->gpuMHz = (int)strtol(lp + 1, NULL, 10);
+    return NULL;
+}
+
+static void readPerfDetail(TbMetrics *m) {
+    char *buf = readSysctlStringAlloc("kern.tb321fu.perf");
+    if (buf) {
+        const char *p = NULL;
+        if ((p = strstr(buf, "d0(cpus=")) && (p = strstr(p, "state="))) m->d0MHz = strtod(p + 6, NULL);
+        if ((p = strstr(buf, "d1(cpus=")) && (p = strstr(p, "state="))) m->d1MHz = strtod(p + 6, NULL);
+        if ((p = strstr(buf, "d2(cpus=")) && (p = strstr(p, "state="))) m->d2MHz = strtod(p + 6, NULL);
+        if ((p = strstr(buf, "d3(cpus=")) && (p = strstr(p, "state="))) m->d3MHz = strtod(p + 6, NULL);
+        if ((p = strstr(buf, "TB321FU thermal:"))) {
+            const char *q;
+            if ((q = strstr(p, "d0="))) m->d0C = strtod(q + 3, NULL);
+            if ((q = strstr(p, "d1="))) m->d1C = strtod(q + 3, NULL);
+            if ((q = strstr(p, "d2="))) m->d2C = strtod(q + 3, NULL);
+            if ((q = strstr(p, "d3="))) m->d3C = strtod(q + 3, NULL);
+            if ((q = strstr(p, "gpu="))) m->gpuC = strtod(q + 4, NULL);
+        }
+        if ((p = strstr(buf, "TB321FU gpu-dcvs:"))) {
+            const char *lp = strchr(p, '(');
+            if (lp) m->gpuMHz = (int)strtol(lp + 1, NULL, 10);
+        }
+        free(buf);
+    }
+    if (!readSysctlString("kern.tb321fu.build_id", m->buildId, sizeof(m->buildId))) {
+        strlcpy(m->buildId, "unknown", sizeof(m->buildId));
+    }
+    strlcpy(m->metalPlugin, "Metal", sizeof(m->metalPlugin));
+    io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (gpu) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(gpu, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+        if (prop && CFGetTypeID(prop) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)prop, m->metalPlugin, sizeof(m->metalPlugin), kCFStringEncodingUTF8);
+        }
+        if (prop) CFRelease(prop);
+        IOObjectRelease(gpu);
     }
 }
 
@@ -139,18 +180,42 @@ static void readDisplayAndDisk(TbMetrics *m) {
     }
 }
 
-static void runHelperAsync(NSString *path, NSArray<NSString *> *args, dispatch_block_t done) {
+static void runHelperWithResultAsync(NSString *path, NSArray<NSString *> *args,
+                                     void (^done)(int rc, NSString *stdoutText, NSString *stderrText)) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:path];
         task.arguments = args;
-        task.standardOutput = [NSPipe pipe];
-        task.standardError = [NSPipe pipe];
+        NSPipe *outPipe = [NSPipe pipe];
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardOutput = outPipe;
+        task.standardError = errPipe;
         NSError *err = nil;
+        int rc = -1;
+        NSString *outStr = @"";
+        NSString *errStr = @"";
         if ([task launchAndReturnError:&err]) {
+            NSData *od = [[outPipe fileHandleForReading] readDataToEndOfFile];
+            NSData *ed = [[errPipe fileHandleForReading] readDataToEndOfFile];
             [task waitUntilExit];
+            rc = task.terminationStatus;
+            outStr = [[NSString alloc] initWithData:(od ?: [NSData data]) encoding:NSUTF8StringEncoding] ?: @"";
+            errStr = [[NSString alloc] initWithData:(ed ?: [NSData data]) encoding:NSUTF8StringEncoding] ?: @"";
+        } else {
+            errStr = err.localizedDescription ?: @"launch failed";
         }
-        if (done) dispatch_async(dispatch_get_main_queue(), done);
+        if (done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                done(rc, outStr, errStr);
+            });
+        }
+    });
+}
+
+static void runHelperAsync(NSString *path, NSArray<NSString *> *args, dispatch_block_t done) {
+    runHelperWithResultAsync(path, args, ^(int rc, NSString *outStr, NSString *errStr) {
+        (void)rc; (void)outStr; (void)errStr;
+        if (done) done();
     });
 }
 
@@ -189,6 +254,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 @property (strong) NSTextField *lblMemDisk;
 @property (strong) NSTextField *lblBatt;
 @property (strong) NSTextField *lblNet;
+@property (strong) NSTextField *lblBuild;
 @property (strong) NSSegmentedControl *segRotate;
 @end
 
@@ -205,7 +271,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
 - (void)buildPopover {
     NSViewController *vc = [[NSViewController alloc] init];
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 324, 318)];
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 368)];
     vc.view = root;
 
     NSStackView *stack = [[NSStackView alloc] initWithFrame:NSInsetRect(root.bounds, 14, 12)];
@@ -229,8 +295,9 @@ static OSStatus requestCleanRestartToAndroid(void) {
     self.lblMemDisk = [self makeLabel:monoFont color:NSColor.labelColor];
     self.lblBatt = [self makeLabel:monoFont color:NSColor.labelColor];
     self.lblNet = [self makeLabel:monoFont color:NSColor.secondaryLabelColor];
+    self.lblBuild = [self makeLabel:monoFont color:NSColor.tertiaryLabelColor];
 
-    for (NSTextField *f in @[self.lblCpu, self.lblClusters, self.lblGpuDisp, self.lblMemDisk, self.lblBatt, self.lblNet]) {
+    for (NSTextField *f in @[self.lblCpu, self.lblClusters, self.lblGpuDisp, self.lblMemDisk, self.lblBatt, self.lblNet, self.lblBuild]) {
         [stack addArrangedSubview:f];
     }
 
@@ -264,6 +331,12 @@ static OSStatus requestCleanRestartToAndroid(void) {
     btnAndroid.bezelStyle = NSBezelStyleRounded;
     [row addArrangedSubview:btnAndroid];
     [stack addArrangedSubview:row];
+
+    NSButton *btnDiag = [NSButton buttonWithTitle:L(@"Export Redacted Diagnostics", @"导出脱敏诊断包")
+                                           target:self
+                                           action:@selector(onExportDiag:)];
+    btnDiag.bezelStyle = NSBezelStyleRounded;
+    [stack addArrangedSubview:btnDiag];
 
     self.popover = [[NSPopover alloc] init];
     self.popover.behavior = NSPopoverBehaviorTransient;
@@ -353,6 +426,8 @@ static OSStatus requestCleanRestartToAndroid(void) {
                                 m.battPct, m.battMv / 1000.0, m.battWatts, m.battTempC, m.battCycles];
     self.lblNet.stringValue = [NSString stringWithFormat:@"Wi-Fi en0 ↓%.1f KB/s  ↑%.1f KB/s",
                                m.netRxKBps, m.netTxKBps];
+    self.lblBuild.stringValue = [NSString stringWithFormat:@"Metal %s · build %s",
+                                 m.metalPlugin, m.buildId];
 
     NSInteger idx = (m.dispRot == 90) ? 1 : (m.dispRot == 180) ? 2 : (m.dispRot == 270) ? 3 : 0;
     self.segRotate.selectedSegment = idx;
@@ -402,6 +477,33 @@ static OSStatus requestCleanRestartToAndroid(void) {
 - (void)onToggleOsk:(id)sender {
     (void)sender;
     runHelperAsync(@"/private/var/ngpu/bin/tb321fu-osk", @[@"--toggle"], nil);
+}
+
+- (void)onExportDiag:(id)sender {
+    (void)sender;
+    [self.popover performClose:nil];
+    runHelperWithResultAsync(@"/private/var/ngpu/bin/tb321fu-collect-diag", @[], ^(int rc, NSString *outStr, NSString *errStr) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        NSString *trimmedOut = [outStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (rc == 0 && trimmedOut.length > 0) {
+            alert.messageText = L(@"Redacted Diagnostics Exported", @"脱敏诊断包已导出");
+            alert.informativeText = [NSString stringWithFormat:
+                L(@"Saved to %@ with serial/MAC/SSID/IPs redacted (UUIDs pseudonymized).",
+                  @"已保存至 %@（序列号/MAC/SSID/IP 已自动脱敏，UUID 保持可关联映射）。"),
+                trimmedOut];
+        } else {
+            alert.alertStyle = NSAlertStyleWarning;
+            alert.messageText = L(@"Diagnostics Export Failed", @"脱敏诊断包导出失败");
+            NSString *detail = [errStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            alert.informativeText = [NSString stringWithFormat:
+                L(@"tb321fu-collect-diag exited with status %d: %@",
+                  @"tb321fu-collect-diag 退出码 %d：%@"),
+                rc, detail.length ? detail : @"unknown error"];
+        }
+        [alert addButtonWithTitle:L(@"OK", @"好的")];
+        [NSApp activateIgnoringOtherApps:YES];
+        [alert runModal];
+    });
 }
 
 - (void)onRebootAndroid:(id)sender {

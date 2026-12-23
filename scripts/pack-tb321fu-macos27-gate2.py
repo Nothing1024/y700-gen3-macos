@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -58,6 +59,27 @@ sys.path.insert(0, str(HERE.parent))
 from unixnu import cli, payload, ramdisk  # noqa: E402
 from unixnu.config import Context  # noqa: E402
 from inject_gpu_adt import parse_adt, patch_adt_bytes  # noqa: E402
+
+
+def resolve_pack_build_id() -> str:
+    try:
+        sha12 = subprocess.check_output(
+            ["git", "-C", str(DEVICE), "rev-parse", "--short=12", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        dirty = subprocess.run(["git", "-C", str(DEVICE), "diff", "--quiet", "HEAD"]).returncode != 0
+        pack_id = f"{sha12}-dirty" if dirty else sha12
+    except Exception:
+        pack_id = "unknown"
+    rep_path = WORK / "tree/build/native-legacy-display/build-report.json"
+    if rep_path.is_file():
+        try:
+            k_id = str(json.loads(rep_path.read_text()).get("build_id", "")).strip()
+            if k_id and pack_id != "unknown" and k_id != pack_id:
+                print(f"[WARN] Pack build_id ({pack_id}) != kernel build_id ({k_id}); bootguard will flag STALE")
+        except Exception:
+            pass
+    return pack_id
 
 
 def sha_bytes(data: bytes) -> str:
@@ -443,6 +465,16 @@ def main() -> None:
         action="store_true",
         help="Include legacy binary-patched bluetoothd/BlueTool/QcaBTType0.dylib (default: off, use stock Apple binaries with ErhaiBtHciShim)",
     )
+    ap.add_argument(
+        "--dev-diagd",
+        action="store_true",
+        help="Enable token-authenticated tb321fu-diagd HTTP telemetry daemon (default: OFF for daily/public builds)",
+    )
+    ap.add_argument(
+        "--diagd-token",
+        default="",
+        help="Explicit hex token for --dev-diagd (default: generate random 32-hex-char token saved to out_images/*_diagd.token)",
+    )
     args = ap.parse_args()
 
     required = [
@@ -466,7 +498,19 @@ def main() -> None:
     scratch.mkdir(parents=True, exist_ok=True)
 
     # 1. Assemble NGPUADD2 gpuaddon.bin
+    build_id = resolve_pack_build_id()
+    diagd_token = ""
+    if args.dev_diagd:
+        diagd_token = args.diagd_token.strip() or secrets.token_hex(16)
+        tok_path = OUT_DIR / f"tb321fu_macos27_{args.tag}_diagd.token"
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_text(diagd_token + "\n")
+        os.chmod(tok_path, 0o600)
+        print(f"[DEV] tb321fu-diagd enabled (token saved to {tok_path}, mode 0600)")
     entries: list[tuple[str, int, bytes]] = []
+    entries.append(("etc/tb321fu-build-id", 0o644, (build_id + "\n").encode("utf-8")))
+    if diagd_token:
+        entries.append(("etc/tb321fu-diagd.token", 0o600, (diagd_token + "\n").encode("utf-8")))
     add_dir_entries(entries, "GPUBundles/Metal2Adreno.bundle", M2A_BUNDLE)
     entries.append(("GPUBundles/Metal2Adreno.publish", 0o644, b"1\n"))
     stub_plist = plistlib.dumps(
@@ -533,12 +577,13 @@ def main() -> None:
         raise SystemExit(f"Unexpected FD size: 0x{len(fd):x}")
 
     # 4. Build initdata and live variants
+    diagd_args = ["tb321fu-diagd=1"] if args.dev_diagd else []
     variants = {}
     if not args.live_only:
         init_img = OUT_DIR / f"tb321fu_macos27_{args.tag}_initdata.img"
         variants["initdata"] = build_variant(
             "initdata",
-            [f"autoreset={args.autoreset}", "data-reset=1"],
+            [f"autoreset={args.autoreset}", "data-reset=1", *diagd_args],
             addon_path,
             owner_trust,
             shim,
@@ -555,7 +600,7 @@ def main() -> None:
     live_img = OUT_DIR / f"tb321fu_macos27_{args.tag}_live.img"
     variants["live"] = build_variant(
         "live",
-        [f"autoreset={args.autoreset}"],
+        [f"autoreset={args.autoreset}", *diagd_args],
         addon_path,
         owner_trust,
         shim,
@@ -571,6 +616,8 @@ def main() -> None:
 
     report = {
         "tag": args.tag,
+        "build_id": build_id,
+        "dev_diagd": bool(args.dev_diagd),
         "kernel_sha256": sha_file(KERNEL_PATH),
         "vroot_policies_sha256": sha_file(VROOT_POLICIES),
         "data_seed_sha256": sha_file(DATA_SEED),

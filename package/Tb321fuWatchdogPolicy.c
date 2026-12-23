@@ -50,7 +50,12 @@ char PE_builtin_boot_args[] =
     " timebase-user=1 cs-lazy=1 armcpu-edge=1 boot-payload-release=1"
     " acm_fastsim=1 lite=1"
     " tb321fu-iris33=1 vt-paravirt=1 wifi=1 wifi-hw-csum=0 bluetooth=1 adsp=2 audio=1 battery=1"
-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,bluetoothd,BlueTool"
+    " vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
+    "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
+    "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"
+    "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
+    "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
+    "iPhone+Mirroring"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
     " vm_compression_limit=786432 vm_idle_compress_target_mb=6144 ml-timeout-lock-panic-scale=40"
 #endif

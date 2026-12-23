@@ -246,6 +246,58 @@ def build_bt_probe() -> None:
     ent.unlink()
 
 
+def build_colorspace() -> None:
+    src = TOOLS / "tb321fu-colorspace/tb321fu-colorspace.c"
+    out = STAGE / "bin/tb321fu-colorspace"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror",
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "ApplicationServices", "-framework", "ColorSync", "-framework", "CoreFoundation",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.colorspace", str(out)])
+    plist_dst = STAGE / "Library/LaunchAgents/org.tb321fu.colorspace.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(TOOLS / "tb321fu-colorspace/org.tb321fu.colorspace.plist", plist_dst)
+
+
+def build_bootguard() -> None:
+    src = TOOLS / "tb321fu-bootguard/tb321fu-bootguard.m"
+    out = STAGE / "bin/tb321fu-bootguard"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-I", str(TOOLS / "tb321fu-bootguard"),
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "Foundation", "-framework", "IOKit", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "com.tb321fu.bootguard", str(out)])
+    plist_dst = STAGE / "Library/LaunchDaemons/com.tb321fu.bootguard.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(TOOLS / "tb321fu-bootguard/com.tb321fu.bootguard.plist", plist_dst)
+
+
+def build_collect_diag() -> None:
+    src = TOOLS / "tb321fu-collect-diag/tb321fu-collect-diag.m"
+    out = STAGE / "bin/tb321fu-collect-diag"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "Foundation", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.collect-diag", str(out)])
+
+
 def build_thermald() -> None:
     src = TOOLS / "tb321fu-thermald/tb321fu-thermald.m"
     out = STAGE / "bin/tb321fu-thermald"
@@ -286,6 +338,21 @@ def stage_daemons() -> None:
         shutil.copyfile(plist, ld_dir / plist.name)
 
 
+def build_apfs_boot_util() -> None:
+    src = TOOLS / "apfs_boot_util_tb321fu.c"
+    out = ROOT / ".cache/tb321fu-bootshim-stage/bootshim/apfs_boot_util"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror",
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "CoreFoundation",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "com.apple.apfs_boot_util", str(out)])
+
+
 def main() -> None:
     if STAGE.exists():
         shutil.rmtree(STAGE)
@@ -296,7 +363,11 @@ def main() -> None:
     build_status_app()
     build_video_service()
     build_bt_probe()
+    build_colorspace()
+    build_bootguard()
+    build_collect_diag()
     build_thermald()
+    build_apfs_boot_util()
     stage_daemons()
     print(f"[OK] All Batch A + Batch B UX/system tools staged under {STAGE}")
 

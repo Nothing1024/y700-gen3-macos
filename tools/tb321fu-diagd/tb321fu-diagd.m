@@ -18,6 +18,7 @@
 #import <IOKit/ps/IOPSKeys.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -32,13 +33,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <zlib.h>
+#include "../tb321fu-bootguard/bootguard_health.h"
 
 extern char **environ;
 
 #define DIAG_PORT 17321
 #define DIAG_DIR  "/Users/Shared/tb321fu-diag"
+#define DIAG_TOKEN_NGPU "/private/var/ngpu/etc/tb321fu-diagd.token"
+#define DIAG_TOKEN_DB   "/private/var/db/tb321fu-diagd.token"
 
 static uint64_t gStartTicks = 0;
+static char gAuthToken[128] = {0};
 
 static double
 ticks_to_ms(uint64_t ticks)
@@ -834,13 +839,15 @@ heartbeat_thread(void *arg)
 {
 	(void)arg;
 	mkdir("/Users/Shared", 01777);
-	mkdir(DIAG_DIR, 0777);
-	chmod(DIAG_DIR, 0777);
+	mkdir(DIAG_DIR, 0755);
+	chmod(DIAG_DIR, 0755);
 	BOOL autorunDone = NO;
 	for (;;) {
 		@autoreleasepool {
 			configure_usb_ncm_alias_loop();
-			if (!autorunDone && access(DIAG_DIR "/autorun.sh", R_OK) == 0) {
+			struct stat ar_st;
+			if (!autorunDone && lstat(DIAG_DIR "/autorun.sh", &ar_st) == 0 &&
+			    S_ISREG(ar_st.st_mode) && ar_st.st_uid == 0 && (ar_st.st_mode & 0022) == 0) {
 				autorunDone = YES;
 				NSDictionary *ar = run_command_sync(@"/bin/sh " DIAG_DIR "/autorun.sh", 0, 60.0);
 				NSData *ard = [NSJSONSerialization dataWithJSONObject:ar options:NSJSONWritingPrettyPrinted error:nil];
@@ -1002,11 +1009,28 @@ handle_client(int fd)
 		}
 
 		NSString *hdrStr = [[NSString alloc] initWithBytes:req.bytes length:(NSUInteger)(hdrEnd - 4) encoding:NSISOLatin1StringEncoding] ?: @"";
-		NSString *firstLine = [[hdrStr componentsSeparatedByString:@"\r\n"] firstObject] ?: @"";
+		NSArray<NSString *> *hdrLines = [hdrStr componentsSeparatedByString:@"\r\n"];
+		NSString *firstLine = [hdrLines firstObject] ?: @"";
 		NSArray *parts = [firstLine componentsSeparatedByString:@" "];
 		if (parts.count < 2) {
 			close(fd);
 			return;
+		}
+		{
+			NSString *provided = @"";
+			for (NSUInteger li = 1; li < hdrLines.count; ++li) {
+				NSString *line = hdrLines[li];
+				if ([[line lowercaseString] hasPrefix:@"x-tb321fu-token:"]) {
+					provided = [[line substringFromIndex:16]
+					    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+					break;
+				}
+			}
+			if (!tb_consttime_eq(provided.UTF8String, gAuthToken)) {
+				send_json(fd, 401, @{@"ok": @NO, @"error": @"unauthorized"});
+				close(fd);
+				return;
+			}
 		}
 		NSString *method = parts[0];
 		NSString *fullTarget = parts[1];
@@ -1121,11 +1145,62 @@ handle_client(int fd)
 	}
 }
 
+static int
+load_token_from_file(const char *path, char *out, size_t cap)
+{
+	int fd = open(path, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) {
+		return 0;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077) != 0) {
+		fprintf(stderr, "[tb321fu-diagd] refusing insecure token file %s (require root:0600)\n", path);
+		close(fd);
+		return 0;
+	}
+	FILE *fp = fdopen(fd, "r");
+	if (!fp) {
+		close(fd);
+		return 0;
+	}
+	char line[256] = {0};
+	int ok = 0;
+	if (fgets(line, sizeof(line), fp)) {
+		size_t n = strlen(line);
+		while (n > 0 && isspace((unsigned char)line[n - 1])) {
+			line[--n] = '\0';
+		}
+		if (n >= 8 && n < cap) {
+			memcpy(out, line, n + 1);
+			ok = 1;
+		}
+	}
+	fclose(fp);
+	return ok;
+}
+
 int
 main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
 	gStartTicks = mach_absolute_time();
+
+	NSString *bootargs = sysctl_str("kern.bootargs");
+	if (!tb_bootarg_enabled(bootargs.UTF8String, "tb321fu-diagd")) {
+		fprintf(stderr, "[tb321fu-diagd] disabled by default (boot-arg tb321fu-diagd=1 not set); exiting cleanly\n");
+		return 0;
+	}
+
+	if (!tb_bootarg_value(bootargs.UTF8String, "tb321fu-diagd-token", gAuthToken, sizeof(gAuthToken))) {
+		if (!load_token_from_file(DIAG_TOKEN_NGPU, gAuthToken, sizeof(gAuthToken))) {
+			(void)load_token_from_file(DIAG_TOKEN_DB, gAuthToken, sizeof(gAuthToken));
+		}
+	}
+	if (gAuthToken[0] == '\0') {
+		fprintf(stderr, "[tb321fu-diagd] ERROR: tb321fu-diagd=1 set without a valid root-owned 0600 token; refusing to open :%d\n", DIAG_PORT);
+		return 0;
+	}
+	fprintf(stderr, "[tb321fu-diagd] dev mode active on [::]:%d (X-TB321FU-Token auth enforced)\n", DIAG_PORT);
 
 	pthread_t hb;
 	pthread_create(&hb, NULL, heartbeat_thread, NULL);

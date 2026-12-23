@@ -28,10 +28,18 @@ static const char *const kKeepPrefixes[] = {
 	"/Users/",
 	"/Library/Preferences/",
 	"/Library/Keychains/",
+	"/Library/Apple/System/Library/Extensions/",
+	"/Library/Apple/System/Library/LaunchAgents/",
+	"/Library/Apple/System/Library/LaunchDaemons/",
+	"/Library/Apple/System/Library/Receipts/",
+	"/Library/Apple/System/Library/InstallerSandboxes/",
 };
 
 static const char *const kReadonlyDirs[] = {
-	"/Library/Apple",
+	"/Library/Apple/Library",
+	"/Library/Apple/usr",
+	"/Library/Apple/System/Library/CoreServices",
+	"/Library/Apple/System/Library/PrivateFrameworks",
 	"/Library/Application Support/Apple",
 	"/Library/Documentation",
 	"/Library/WebServer",
@@ -111,9 +119,6 @@ ensure_readonly_dir_symlinks(void)
 				}
 			}
 			remove_tree(dst);
-			if (i == 0) {
-				remove_tree(DATA_ROOT "/private/var/db/KernelExtensionManagement/Staging");
-			}
 		}
 		if (symlink(src, dst) == 0) {
 			(void)lchown(dst, 0, 0);

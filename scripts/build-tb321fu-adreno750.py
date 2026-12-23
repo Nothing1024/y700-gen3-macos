@@ -577,7 +577,8 @@ namespace Nt01Hwsched {''', 1)
         '                    const uint32_t ifpcCnt = Nt01Hwsched::gIo.core ? loadGpuClock(Nt01Hwsched::gIo.core + 0x4c) : 0u;\n'
         '                    const uint32_t gxOff = Nt01Hwsched::gIo.core ? (loadGpuClock(Nt01Hwsched::gIo.core + 0xd0) & 3u) : 0u;\n'
         '                    int n = snprintf(buf, cap,\n'
-        '                        "TB321FU gpu-dcvs: lvl=%u(%uMHz) bw=%u cap=%u(%uMHz) busy=%u%% gpu_t=%d.%dC batt_t=%d.%dC lpm=%u votes=%u fail=%u tsteps=%u drains=%u ifpc=%u(%u,gx=%u,p=%u,fe=%u) acd=%u/%u\\n",\n'
+        '                        "TB321FU gpu-dcvs: lvl=%u(%uMHz) bw=%u cap=%u(%uMHz) busy=%u%% gpu_t=%d.%dC batt_t=%d.%dC lpm=%u votes=%u fail=%u tsteps=%u drains=%u ifpc=%u(%u,gx=%u,p=%u,fe=%u) acd=%u/%u\\n"\n'
+        '                        "TB321FU gpu-live: sub=%u ret=%u to=%u err=%u\\n",\n'
         '                        l, mhzOf(l), __atomic_load_n(&s.curBw, __ATOMIC_RELAXED),\n'
         '                        c, mhzOf(c), __atomic_load_n(&s.busyPct, __ATOMIC_RELAXED),\n'
         '                        t / 1000, (t >= 0 ? (t % 1000) : ((-t) % 1000)) / 100,\n'
@@ -592,7 +593,11 @@ namespace Nt01Hwsched {''', 1)
         '                        __atomic_load_n(&Nt01Hwsched::gGpuIfpcPaused, __ATOMIC_RELAXED),\n'
         '                        __atomic_load_n(&gGmuAoFenceErrs, __ATOMIC_RELAXED),\n'
         '                        __atomic_load_n(&Nt01Hwsched::gGpuAcdState, __ATOMIC_RELAXED),\n'
-        '                        __atomic_load_n(&Nt01Hwsched::gGpuAcdStage, __ATOMIC_RELAXED));\n'
+        '                        __atomic_load_n(&Nt01Hwsched::gGpuAcdStage, __ATOMIC_RELAXED),\n'
+        '                        __atomic_load_n(&Nt01Hwsched::gTotalSubmits, __ATOMIC_RELAXED),\n'
+        '                        __atomic_load_n(&Nt01Hwsched::gTotalRetires, __ATOMIC_RELAXED),\n'
+        '                        __atomic_load_n(&Nt01Hwsched::gTotalTimeouts, __ATOMIC_RELAXED),\n'
+        '                        __atomic_load_n(&Nt01Hwsched::gTotalErrs, __ATOMIC_RELAXED));\n'
         '                    return (n > 0) ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;\n'
         '                }\n'
         '                static void worker(void *, wait_result_t) {\n'
@@ -1849,7 +1854,24 @@ extern "C" void tb321fu_vm_event(unsigned, uint64_t, uint64_t, unsigned, unsigne
     # 5. Staged AGXAccelerator (21H461 IOAcceleratorES)
     objs.extend(build_staged_accelerator(cxx_rec))
 
-    # 6. Pack everything into build/adreno740/libAdreno740.a
+    # 6. Pre-archive driver object safety audit (weak imports, stack ceilings, EL2 MMIO ISV=1)
+    dev_scripts = Path(os.environ.get("UNIXNU_DEVICE", str(Path(__file__).resolve().parents[1]))).resolve() / "scripts"
+    for cand in (Path(__file__).resolve().parent, dev_scripts):
+        if (cand / "driver_obj_audit.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            import driver_obj_audit as doa  # type: ignore
+            max_by, mmio_n, errs = doa.audit_objects([Path(o) for o in objs])
+            if errs:
+                for err in errs:
+                    print(f"AUDIT FAIL: {err}", file=sys.stderr)
+                raise SystemExit(f"driver_obj_audit rejected {len(errs)} GPU object violation(s)")
+            peak_name, peak_bytes = max(max_by.items(), key=lambda kv: kv[1]) if max_by else ("none", 0)
+            print(f"PASS: driver_obj_audit checked {len(objs)} GPU objects "
+                  f"(mmio_helpers={mmio_n}, max_stack={peak_bytes}B in {peak_name}, errors=0)")
+            break
+
+    # 7. Pack everything into build/adreno740/libAdreno740.a
     archive = OUT / "libAdreno740.a"
     archive.unlink(missing_ok=True)
     subprocess.run(["ar", "rcs", str(archive)] + [str(o) for o in objs], check=True)

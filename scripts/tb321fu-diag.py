@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -21,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 PORT = 17321
+TOKEN_HEADER = "X-TB321FU-Token"
 
 
 def discover_usb_ncm_hosts() -> list[str]:
@@ -64,7 +66,14 @@ def discover_usb_ncm_hosts() -> list[str]:
     return list(dict.fromkeys(hosts))
 
 
-def raw_http(host: str, method: str, path: str, body: bytes = b"", timeout: float = 10.0) -> tuple[int, bytes]:
+def raw_http(
+    host: str,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    timeout: float = 10.0,
+    token: str | None = None,
+) -> tuple[int, bytes]:
     if host.startswith("[") and host.endswith("]"):
         v6 = host[1:-1]
         addr_part, _, scope = v6.partition("%")
@@ -75,12 +84,15 @@ def raw_http(host: str, method: str, path: str, body: bytes = b"", timeout: floa
     else:
         sock = socket.create_connection((host, PORT), timeout=timeout)
     try:
-        req = (
-            f"{method} {path} HTTP/1.1\r\n"
-            f"Host: {host}:{PORT}\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n"
-        ).encode("ascii") + body
+        headers = [
+            f"{method} {path} HTTP/1.1",
+            f"Host: {host}:{PORT}",
+            f"Content-Length: {len(body)}",
+            "Connection: close",
+        ]
+        if token:
+            headers.append(f"{TOKEN_HEADER}: {token}")
+        req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
         sock.sendall(req)
         chunks = []
         while True:
@@ -98,28 +110,47 @@ def raw_http(host: str, method: str, path: str, body: bytes = b"", timeout: floa
     return code, payload
 
 
-def find_live_host(explicit: str | None, wait_sec: float = 0.0) -> str:
+def find_live_host(explicit: str | None, wait_sec: float = 0.0, token: str | None = None) -> str:
     t0 = time.time()
+    saw_unauth: str | None = None
     while True:
         cands = [explicit] if explicit else discover_usb_ncm_hosts()
         for h in cands:
             if not h:
                 continue
             try:
-                code, body = raw_http(h, "GET", "/ping", timeout=1.5)
+                code, body = raw_http(h, "GET", "/ping", timeout=1.5, token=token)
                 if code == 200 and b'"ok"' in body:
                     return h
+                if code == 401:
+                    saw_unauth = h
             except Exception:
                 pass
+        if saw_unauth:
+            raise SystemExit(
+                f"tb321fu-diagd at {saw_unauth}:{PORT} returned HTTP 401 Unauthorized "
+                "(pass --token / --token-file or set TB321FU_DIAGD_TOKEN)"
+            )
         if time.time() - t0 >= wait_sec:
             raise SystemExit(f"Could not reach tb321fu-diagd on :{PORT} (tried {cands})")
         time.sleep(1.0)
+
+
+def resolve_token(args: argparse.Namespace) -> str | None:
+    if args.token:
+        return args.token.strip()
+    if args.token_file:
+        return args.token_file.read_text(encoding="utf-8").strip()
+    env_tok = os.environ.get("TB321FU_DIAGD_TOKEN", "").strip()
+    return env_tok or None
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="Explicit IPv4 or [fe80::...%%enX]")
     parser.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for diagd to come online")
+    parser.add_argument("--token", help="Shared X-TB321FU-Token (or set TB321FU_DIAGD_TOKEN)")
+    parser.add_argument("--token-file", type=Path, help="Read shared X-TB321FU-Token from a 0600 file")
     sub = parser.add_subparsers(dest="sub", required=True)
     sub.add_parser("ping")
     sub.add_parser("telemetry")
@@ -146,59 +177,58 @@ def main() -> None:
     p_sc.add_argument("local", type=Path)
 
     args = parser.parse_args()
-    host = find_live_host(args.host, wait_sec=args.wait)
+    token = resolve_token(args)
+    host = find_live_host(args.host, wait_sec=args.wait, token=token)
     if args.sub == "ping":
-        _, b = raw_http(host, "GET", "/ping")
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/ping", token=token)
     elif args.sub == "telemetry":
-        _, b = raw_http(host, "GET", "/telemetry", timeout=20.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/telemetry", timeout=20.0, token=token)
     elif args.sub == "disarm":
-        _, b = raw_http(host, "POST", "/control", json.dumps({"cmd": "autoreset=0"}).encode())
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "POST", "/control", json.dumps({"cmd": "autoreset=0"}).encode(), token=token)
     elif args.sub == "control":
-        _, b = raw_http(host, "POST", "/control", json.dumps({"cmd": args.cmd}).encode())
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "POST", "/control", json.dumps({"cmd": args.cmd}).encode(), token=token)
     elif args.sub == "metal":
-        _, b = raw_http(host, "GET", "/test/metal", timeout=30.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/test/metal", timeout=30.0, token=token)
     elif args.sub == "cpu":
-        _, b = raw_http(host, "GET", "/test/cpu", timeout=45.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/test/cpu", timeout=45.0, token=token)
     elif args.sub == "video":
-        _, b = raw_http(host, "GET", "/test/video", timeout=60.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/test/video", timeout=60.0, token=token)
     elif args.sub == "audio":
-        _, b = raw_http(host, "GET", "/test/audio", timeout=15.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/test/audio", timeout=15.0, token=token)
     elif args.sub == "audio-play":
-        _, b = raw_http(host, "GET", "/test/audio_play", timeout=20.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "GET", "/test/audio_play", timeout=20.0, token=token)
     elif args.sub == "exec":
         payload = json.dumps({"cmd": args.cmd, "uid": args.uid, "timeout": args.timeout}).encode()
-        _, b = raw_http(host, "POST", "/exec", payload, timeout=args.timeout + 5.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "POST", "/exec", payload, timeout=args.timeout + 5.0, token=token)
     elif args.sub == "upload":
         q = urllib.parse.urlencode({"path": args.remote, "mode": args.mode})
-        _, b = raw_http(host, "POST", f"/upload?{q}", args.local.read_bytes(), timeout=60.0)
-        sys.stdout.buffer.write(b)
+        code, b = raw_http(host, "POST", f"/upload?{q}", args.local.read_bytes(), timeout=60.0, token=token)
     elif args.sub == "download":
         q = urllib.parse.urlencode({"path": args.remote})
-        code, b = raw_http(host, "GET", f"/download?{q}", timeout=60.0)
+        code, b = raw_http(host, "GET", f"/download?{q}", timeout=60.0, token=token)
         if code != 200:
             sys.stderr.buffer.write(b)
             raise SystemExit(1)
         args.local.parent.mkdir(parents=True, exist_ok=True)
         args.local.write_bytes(b)
         print(f"Downloaded {len(b)} bytes -> {args.local}")
+        return
     elif args.sub == "screenshot":
-        code, b = raw_http(host, "GET", "/screenshot", timeout=20.0)
+        code, b = raw_http(host, "GET", "/screenshot", timeout=20.0, token=token)
         if code != 200:
             sys.stderr.buffer.write(b)
             raise SystemExit(1)
         args.local.parent.mkdir(parents=True, exist_ok=True)
         args.local.write_bytes(b)
         print(f"Saved screenshot ({len(b)} bytes) -> {args.local}")
+        return
+    else:
+        raise SystemExit(f"Unsupported command: {args.sub}")
+
+    if code >= 400:
+        sys.stderr.buffer.write(b)
+        raise SystemExit(1)
+    sys.stdout.buffer.write(b)
 
 
 if __name__ == "__main__":

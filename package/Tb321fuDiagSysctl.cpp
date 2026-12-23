@@ -100,6 +100,8 @@ extern volatile int native_gpu_bundle_protected __attribute__((weak_import));
 extern volatile int native_gpu_bundle_system_view __attribute__((weak_import));
 extern volatile int native_owner_boot_shim_stage __attribute__((weak_import));
 extern volatile int native_owner_boot_shim_status __attribute__((weak_import));
+extern volatile int native_owner_library_apple_stage __attribute__((weak_import));
+extern volatile int native_owner_library_apple_status __attribute__((weak_import));
 
 // ShengEthernet & USB
 extern volatile int sheng_ethernet_state __attribute__((weak_import));
@@ -117,7 +119,12 @@ extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));
 
 namespace {
 
+#ifndef TB321FU_BUILD_ID
+#define TB321FU_BUILD_ID "unknown"
+#endif
+
 static char gLastControl[64] = "init";
+static const char kTb321fuBuildId[] = TB321FU_BUILD_ID;
 
 static uint32_t opt_u32(const volatile uint32_t *p) { return p ? *p : 0u; }
 static int32_t opt_i32(const volatile int32_t *p) { return p ? *p : -999; }
@@ -129,7 +136,7 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char buf[2048];
+	static char buf[2048];
 	uint32_t gpuClosed = 0, gpuOpened = &native_adreno_publish_stats ? native_adreno_publish_stats(&gpuClosed) : 0;
 	uint32_t fSub = 0, fRet = 0;
 	if (&native_adreno_fences) {
@@ -137,6 +144,7 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	}
 	const int len = snprintf(buf, sizeof(buf),
 	    "{"
+	    "\"build_id\":\"%s\","
 	    "\"avail_cpus\":%u,"
 	    "\"pac_mask\":%u,"
 	    "\"wdt_pings\":%u,"
@@ -152,9 +160,11 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	    "\"hid_stage\":%u,"
 	    "\"gpu\":{\"stage\":%u,\"prereq_mask\":%u,\"clients_opened\":%u,\"clients_closed\":%u,\"fence_submitted\":%u,\"fence_retired\":%u},"
 	    "\"addon\":{\"files\":%d,\"written\":%d,\"same\":%d,\"failed\":%d,\"stage\":%d,\"status\":%d,\"protected\":%d,\"system_view\":%d,\"boot_shim_stage\":%d,\"boot_shim_status\":%d},"
+	    "\"library_apple\":{\"stage\":%d,\"status\":%d},"
 	    "\"ethernet_state\":%d,"
 	    "\"usb\":{\"stage\":%d,\"irqs\":%u,\"power_ons\":%u,\"resets\":%u,\"dma_maps\":%u}"
 	    "}",
+	    kTb321fuBuildId,
 	    processor_avail_count,
 	    __atomic_load_n(&tb321fu_pac_probe_seen_mask, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&tb321fu_wdt_pings, __ATOMIC_RELAXED),
@@ -205,6 +215,8 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	    opt_int(&native_gpu_bundle_system_view),
 	    opt_int(&native_owner_boot_shim_stage),
 	    opt_int(&native_owner_boot_shim_status),
+	    opt_int(&native_owner_library_apple_stage),
+	    opt_int(&native_owner_library_apple_status),
 	    opt_int(&sheng_ethernet_state),
 	    opt_i32(&tb321fu_usb27_stage),
 	    opt_u32(&tb321fu_usb27_irqs),
@@ -214,7 +226,10 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	if (len <= 0) {
 		return EINVAL;
 	}
-	return SYSCTL_OUT(req, buf, static_cast<size_t>(len) + 1u);
+	const size_t out_len = (static_cast<size_t>(len) >= sizeof(buf))
+	    ? (sizeof(buf) - 1u)
+	    : static_cast<size_t>(len);
+	return SYSCTL_OUT(req, buf, out_len + 1u);
 }
 
 static tb321fu_perf_reporter_t gExtraReporters[12];
@@ -373,7 +388,7 @@ sysctl_tb321fu_fb_preview SYSCTL_HANDLER_ARGS
 	int err = SYSCTL_OUT(req, hdr, sizeof(hdr));
 	if (err) return err;
 
-	uint8_t row[kRowBytes];
+	static uint8_t row[kRowBytes];
 	for (uint32_t y = 0; y < kOutH; ++y) {
 		const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(
 		    gFbPreviewBase + static_cast<size_t>(y * 2u) * kSrcStride);
@@ -404,6 +419,15 @@ sysctl_tb321fu_lpm SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+static int
+sysctl_tb321fu_build_id SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	return SYSCTL_OUT(req, kTb321fuBuildId, sizeof(kTb321fuBuildId));
+}
+
 // Explicit dynamic CTLFLAG_OID2 nodes (no CTLFLAG_PERMANENT, as required by XNU 12377 sysctl_register_oid).
 static struct sysctl_oid_list tb321fu_children;
 static struct sysctl_oid tb321fu_node_oid;
@@ -412,6 +436,7 @@ static struct sysctl_oid tb321fu_perf_oid;
 static struct sysctl_oid tb321fu_control_oid;
 static struct sysctl_oid tb321fu_fb_preview_oid;
 static struct sysctl_oid tb321fu_lpm_oid;
+static struct sysctl_oid tb321fu_build_id_oid;
 
 }  // namespace
 
@@ -446,7 +471,8 @@ tb321fu_diag_sysctl_init(void)
 
 	tb321fu_telemetry_oid.oid_parent = &tb321fu_children;
 	tb321fu_telemetry_oid.oid_number = OID_AUTO;
-	tb321fu_telemetry_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	/* Omit CTLFLAG_LOCKED so XNU serializes access to the static formatting buffer. */
+	tb321fu_telemetry_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_OID2);
 	tb321fu_telemetry_oid.oid_name = "telemetry_json";
 	tb321fu_telemetry_oid.oid_handler = sysctl_tb321fu_telemetry;
 	tb321fu_telemetry_oid.oid_fmt = "A";
@@ -456,7 +482,8 @@ tb321fu_diag_sysctl_init(void)
 
 	tb321fu_perf_oid.oid_parent = &tb321fu_children;
 	tb321fu_perf_oid.oid_number = OID_AUTO;
-	tb321fu_perf_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	/* Omit CTLFLAG_LOCKED so XNU serializes access to the static 16 KiB perf buffer. */
+	tb321fu_perf_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_OID2);
 	tb321fu_perf_oid.oid_name = "perf";
 	tb321fu_perf_oid.oid_handler = sysctl_tb321fu_perf;
 	tb321fu_perf_oid.oid_fmt = "A";
@@ -466,7 +493,7 @@ tb321fu_diag_sysctl_init(void)
 
 	tb321fu_control_oid.oid_parent = &tb321fu_children;
 	tb321fu_control_oid.oid_number = OID_AUTO;
-	tb321fu_control_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_control_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_OID2);
 	tb321fu_control_oid.oid_name = "control";
 	tb321fu_control_oid.oid_handler = sysctl_tb321fu_control;
 	tb321fu_control_oid.oid_fmt = "A";
@@ -476,7 +503,8 @@ tb321fu_diag_sysctl_init(void)
 
 	tb321fu_fb_preview_oid.oid_parent = &tb321fu_children;
 	tb321fu_fb_preview_oid.oid_number = OID_AUTO;
-	tb321fu_fb_preview_oid.oid_kind = int(CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	/* Omit CTLFLAG_LOCKED so XNU serializes static row buffer and lazy gFbPreviewMap init. */
+	tb321fu_fb_preview_oid.oid_kind = int(CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_OID2);
 	tb321fu_fb_preview_oid.oid_name = "fb_preview";
 	tb321fu_fb_preview_oid.oid_handler = sysctl_tb321fu_fb_preview;
 	tb321fu_fb_preview_oid.oid_fmt = "S";
@@ -494,7 +522,18 @@ tb321fu_diag_sysctl_init(void)
 	tb321fu_lpm_oid.oid_version = SYSCTL_OID_VERSION;
 	sysctl_register_oid(&tb321fu_lpm_oid);
 
-	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm}\n");
+	tb321fu_build_id_oid.oid_parent = &tb321fu_children;
+	tb321fu_build_id_oid.oid_number = OID_AUTO;
+	tb321fu_build_id_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_build_id_oid.oid_name = "build_id";
+	tb321fu_build_id_oid.oid_handler = sysctl_tb321fu_build_id;
+	tb321fu_build_id_oid.oid_fmt = "A";
+	tb321fu_build_id_oid.oid_descr = "TB321FU embedded Git build identifier";
+	tb321fu_build_id_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_build_id_oid);
+
+	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id} (build=%s)\n",
+	       kTb321fuBuildId);
 	tb321fu_thermal_start();
 	tb321fu_cpufreq_start();
 }

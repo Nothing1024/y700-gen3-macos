@@ -101,6 +101,79 @@ if [ ! -f "$dir/named" ]; then
     fi
 fi
 
+# Wave 0 idempotent system defaults & crash-looping daemon suppression:
+# Run in a subshell with umask 022 so system preference & launchd-disabled plists
+# are created world-readable (0644) rather than 0600 under this script's private umask 077.
+(
+    umask 022
+    launchd_db=/private/var/db/com.apple.xpc.launchd
+    disable_launchd_job() {
+        target=$1
+        domain=${target%/*}
+        label=${target##*/}
+        case $(/bin/launchctl print-disabled "$domain" 2>/dev/null) in
+            *"\"$label\" => disabled"*) ;;
+            *)
+                case $domain in
+                    gui/*)
+                        plist=$launchd_db/disabled.${domain#gui/}.plist
+                        cur=$(/usr/libexec/PlistBuddy -c "Print :$label" "$plist" 2>/dev/null || true)
+                        if [ "$cur" = "false" ]; then
+                            /usr/libexec/PlistBuddy -c "Set :$label true" "$plist" 2>/dev/null || true
+                        elif [ "$cur" != "true" ]; then
+                            /usr/libexec/PlistBuddy -c "Add :$label bool true" "$plist" >/dev/null 2>&1 || true
+                        fi
+                        [ -f "$plist" ] && /bin/chmod 644 "$plist" 2>/dev/null || true
+                        /bin/launchctl print "$domain" >/dev/null 2>&1 &&
+                            /bin/launchctl disable "$target" 2>/dev/null || true
+                        ;;
+                    *)
+                        /bin/launchctl disable "$target" 2>/dev/null && say "disabled $target"
+                        ;;
+                esac
+                ;;
+        esac
+        state=$(/bin/launchctl print "$target" 2>/dev/null) || return 0
+        case $state in
+            *"state = running"*) ;;
+            *) /bin/launchctl bootout "$target" 2>/dev/null || true ;;
+        esac
+    }
+
+    for sys_job in \
+        com.apple.watchdogd \
+        com.apple.mobileactivationd \
+        com.apple.prngseedd \
+        com.apple.security.xprotectd \
+        com.apple.endpointsecurity.endpointsecurityd \
+        com.apple.modelcatalogd; do
+        disable_launchd_job "system/$sys_job"
+    done
+    for home in /Users/*; do
+        uid=$(/usr/bin/stat -f %u "$home" 2>/dev/null) || continue
+        [ "$uid" -ge 501 ] && disable_launchd_job "gui/$uid/com.apple.ModelCatalogAgent"
+    done
+
+    # 2. BLE GATT MTU=512 on com.apple.MobileBluetooth.debug (prevents >512B HID report map truncation)
+    #    and keep Classic inquiry/pairing ScanEnhancements enabled.
+    bt=/Library/Preferences/com.apple.MobileBluetooth.debug
+    /usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements && {
+        /usr/bin/defaults delete "$bt" ScanEnhancements && say "removed DisableScanEnhancements"
+    }
+    /usr/bin/defaults read "$bt" GATT 2>/dev/null | /usr/bin/grep -q 'MTU = 512;' || {
+        /usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512 && say "configured MobileBluetooth.debug GATT MTU=512"
+    }
+    [ -f "$bt.plist" ] && /bin/chmod 644 "$bt.plist" 2>/dev/null || true
+
+    # 3. ScreenSharingServer preventHighPerformanceConnections=true (avoids missing HEVC 4:4:4 HW encoder).
+    ss=/Library/Preferences/com.apple.ScreenSharingServer
+    /usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' || {
+        /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
+            say "configured ScreenSharingServer preventHighPerformanceConnections=true"
+    }
+    [ -f "$ss.plist" ] && /bin/chmod 644 "$ss.plist" 2>/dev/null || true
+)
+
 trap 'save || say "could not save NVRAM"; /usr/bin/touch "$clock"; exit 0' TERM INT HUP
 /usr/bin/touch "$clock"
 ticks=0

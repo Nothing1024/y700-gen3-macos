@@ -52,6 +52,43 @@ def require(cond, message):
         raise SystemExit(message)
 
 
+def resolve_build_id():
+    override = os.environ.get('TB321FU_BUILD_ID', '').strip()
+    if override:
+        return override
+    dev_dir = Path(os.environ.get('UNIXNU_DEVICE', str(ROOT))).resolve()
+    try:
+        sha12 = subprocess.check_output(
+            ['git', '-C', str(dev_dir), 'rev-parse', '--short=12', 'HEAD'],
+            text=True, stderr=subprocess.DEVNULL, env=CLEAN_ENV).strip()
+        dirty = subprocess.run(
+            ['git', '-C', str(dev_dir), 'diff', '--quiet', 'HEAD'],
+            env=CLEAN_ENV).returncode != 0
+        return f'{sha12}-dirty' if dirty else sha12
+    except Exception:
+        return 'unknown'
+
+
+TB321FU_BUILD_ID = resolve_build_id()
+
+
+def run_driver_object_audit(objects):
+    dev_scripts = Path(os.environ.get('UNIXNU_DEVICE', str(ROOT))).resolve() / 'scripts'
+    for candidate in (Path(__file__).resolve().parent, dev_scripts):
+        if (candidate / 'driver_obj_audit.py').is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            break
+    import driver_obj_audit as doa
+    max_by, mmio_n, errs = doa.audit_objects(objects)
+    if errs:
+        joined = '\n'.join(f'  - {e}' for e in errs)
+        raise SystemExit(f'FAIL: driver_obj_audit blocked archive ({len(errs)} errors):\n{joined}')
+    peak_name, peak_bytes = max(max_by.items(), key=lambda kv: kv[1]) if max_by else ('none', 0)
+    print(f'PASS: driver_obj_audit checked {len(objects)} objects '
+          f'(mmio_helpers={mmio_n}, max_stack={peak_bytes}B in {peak_name}, errors=0)')
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -1044,7 +1081,11 @@ gate1_obj = compile_cpp(gate1_src, STAGE / 'Tb321fuGate1.o', extra=('-I', str(KI
 stubs_src = KITS / 'Tb321fuGate1Stubs.cpp'
 stubs_obj = compile_cpp(stubs_src, STAGE / 'Tb321fuGate1Stubs.o', extra=('-I', str(KITS)))
 diag_src = KITS / 'Tb321fuDiagSysctl.cpp'
-diag_obj = compile_cpp(diag_src, STAGE / 'Tb321fuDiagSysctl.o', extra=('-I', str(KITS)))
+diag_obj = compile_cpp(
+    diag_src,
+    STAGE / 'Tb321fuDiagSysctl.o',
+    extra=('-I', str(KITS), f'-DTB321FU_BUILD_ID="{TB321FU_BUILD_ID}"'),
+)
 
 # Real Novatek NT36523N SPI touch + staged CSOT firmware + SPMI/PDC hardware buttons
 geni_spi_src = DRIVERS / 'QcomGeniSpi/GeniSpi.c'
@@ -1366,6 +1407,10 @@ stage_objects = [
     eth_late, eth_bind, eth_addr,
     usb_late, usb_bind, usb_addr,
 ] + iris_objects + wifi_objects + bt_objects + adsp_audio_batt_objects
+run_driver_object_audit([
+    disp_late, support_obj, probe_obj, gop_late, keystore_obj, keyevents_late,
+    *stage_objects,
+])
 run(['xcrun', 'ar', 'rcs', stage_archive, *stage_objects])
 
 # The link-time report validates every source input by content.
@@ -1391,6 +1436,7 @@ source_paths = display_sources + [
 source_paths += sorted(hid_include.rglob('*.h'))
 source_paths = sorted({p for p in source_paths if Path(p).is_file()})
 report = dict(
+    build_id=TB321FU_BUILD_ID,
     source_sha256={rel(p): sha(p) for p in source_paths},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=KERNELCACHE_SHA,

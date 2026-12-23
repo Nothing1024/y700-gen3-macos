@@ -37,3 +37,17 @@ tb321fu-video-plugins-addon-mount.patch
 erhai-vm-share-authenticated-cache-mappings.patch
 erhai-vm-align-64bit-user-va-16k.patch
 tb321fu-skip-wfi-cache-flush.patch
+# Wave 0: 4K APFS verify, ROSV volume-group & LS persist, volfs union, memory/TLB/work_interval, sandbox GPUBundles, Continuity vmm-hide, 26C62 LC prep
+opd2515-0022-system-data-flag-and-bindfs-root-name.patch
+opd2515-0023-upl-abort-needed-and-decmpfs-4k-verify.patch
+opd2515-0025-arm64-connectivity-tg-isolation.patch
+opd2515-0027-bindfs-stable-fsid-uuid-and-ls-store-persist.patch
+opd2515-0029-macos-gpu-bundles-sandbox-map.patch
+opd2515-0030-rosv-shared-space-and-iokit-volgroup.patch
+opd2515-0038-text-fixup-max-64.patch
+opd2515-0041-vmm-hide-1024-and-space-escape.patch
+erhai-host-vm-stats-newer-revision.patch
+erhai-kmem-alloc-contig-ungobble.patch
+erhai-work-interval-macos-create2-priv.patch
+erhai-work-interval-release-tg-disposal.patch
+erhai-codesign-launch-constraint-exec-caller.patch

@@ -10,6 +10,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <kern/thread.h>
@@ -173,9 +174,103 @@ bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
 
 } // namespace
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// macOS 27.3 powerd polls AppleSmartBatteryPack -> AppleSmartBatteryBank every 250 ms
+// while a bank child is absent (_readPackAndBankBatteryData). Publish a single-bank pack.
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+
+class AppleSmartBatteryBank : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+#endif
+
 class Tb321fuBattery final : public IOPMPowerSource {
     OSDeclareDefaultStructors(Tb321fuBattery)
     bool registrationRequested=false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    AppleSmartBatteryPack *pack=nullptr;
+    AppleSmartBatteryBank *bank=nullptr;
+    void updatePackAndBank(const Tb321fuBatteryReading &r,unsigned percent,unsigned mv,
+                           uint32_t designMah,uint32_t fullMah,uint32_t rawCurMah,
+                           int ma,bool full) {
+        OSDictionary *bd=OSDictionary::withCapacity(16);
+        if (!bd) return;
+        auto setU32=[&](const char *k,uint32_t v){
+            if (OSNumber *n=OSNumber::withNumber(v,32)){bd->setObject(k,n);n->release();}
+        };
+        auto setI64=[&](const char *k,int64_t v){
+            if (OSNumber *n=OSNumber::withNumber(static_cast<uint64_t>(v),64)){bd->setObject(k,n);n->release();}
+        };
+        const int64_t dK=temperatureValid(r)?static_cast<int64_t>((r.values[TbTemperature]+27315)/10):3000;
+        setI64("Temperature",dK);
+        setI64("VirtualTemperature",dK);
+        setU32("Voltage",mv);
+        setU32("StateOfCharge",percent);
+        setU32("DesignCapacity",designMah);
+        setU32("FullChargeCapacity",fullMah);
+        setU32("MaxCapacity",fullMah);
+        setU32("RemainingCapacity",rawCurMah);
+        setU32("NominalChargeCapacity",fullMah);
+        setU32("AppleRawCurrentCapacity",rawCurMah);
+        setU32("AppleRawMaxCapacity",fullMah);
+        setU32("AvgTimeToEmpty",65535u);
+        setI64("AverageCurrent",ma);
+        setI64("InstantAmperage",ma);
+        setU32("FullyCharged",full?1u:0u);
+        if ((r.valid&(1u<<TbCycleCount)) && r.values[TbCycleCount]>=0)
+            setU32("CycleCount",static_cast<uint32_t>(r.values[TbCycleCount]));
+        if (OSString *sn=OSString::withCString("TB321FU-PACK0")) {
+            bd->setObject("Serial",sn);
+            setProperty("Serial",sn);
+            sn->release();
+        }
+        setProperty("BatteryData",bd);
+        setProperty("built-in",kOSBooleanTrue);
+        setProperty("TelemetryValid",kOSBooleanTrue);
+        setProperty("DeviceName","tb321fu-battmgr");
+        setProperty("Manufacturer","Lenovo");
+        if (pack && bank) {
+            pack->setProperty("BatteryData",bd);
+            bank->setProperty("BatteryData",bd);
+        } else {
+            AppleSmartBatteryPack *p=OSTypeAlloc(AppleSmartBatteryPack);
+            AppleSmartBatteryBank *b=OSTypeAlloc(AppleSmartBatteryBank);
+            if (p && p->init() && b && b->init() &&
+                p->setProperty("ID",static_cast<uint64_t>(0),32) &&
+                p->setProperty("BankCount",static_cast<uint64_t>(1),32) &&
+                p->setProperty("BatteryData",bd) &&
+                b->setProperty("ID",static_cast<uint64_t>(0),32) &&
+                b->setProperty("BatteryData",bd) &&
+                p->attach(this)) {
+                if (b->attach(p)) {
+                    pack=p;
+                    bank=b;
+                    pack->registerService(kIOServiceSynchronous);
+                    bank->registerService(kIOServiceSynchronous);
+                } else {
+                    p->detach(this);
+                    OSSafeReleaseNULL(b);
+                    OSSafeReleaseNULL(p);
+                }
+            } else {
+                OSSafeReleaseNULL(b);
+                OSSafeReleaseNULL(p);
+            }
+        }
+        bd->release();
+    }
+public:
+    void free() override {
+        OSSafeReleaseNULL(bank);
+        OSSafeReleaseNULL(pack);
+        IOPMPowerSource::free();
+    }
+private:
+#endif
 
 #if defined(TB321FU_BATTERY_SNAPSHOT) && TB321FU_BATTERY_SNAPSHOT
     // The worker is the only writer. Keep all nine registry values together
@@ -339,13 +434,16 @@ public:
         setProperty("DesignCapacity",designMah,32);
         if ((r.valid&(1u<<TbCycleCount)) && r.values[TbCycleCount]>=0)
             setCycleCount(static_cast<unsigned>(r.values[TbCycleCount]));
+        int ma=0;
         if (r.valid&(1u<<TbCurrent)) {
-            const int ma=static_cast<int>(r.values[TbCurrent]/1000);
+            ma=static_cast<int>(r.values[TbCurrent]/1000);
             setAmperage(ma);
             setProperty("InstantAmperage",static_cast<uint64_t>(static_cast<int64_t>(ma)),64);
         }
         setProperty("AppleRawCurrentCapacity",rawCurMah,32);
         setProperty("AppleRawMaxCapacity",fullMah,32);
+        setProperty("NominalChargeCapacity",fullMah,32);
+        updatePackAndBank(r,percent,mv,designMah,fullMah,rawCurMah,ma,full);
         setAdapterInfo(online?1:0);
         if (online) {
             if (OSDictionary *ad=OSDictionary::withCapacity(4)) {

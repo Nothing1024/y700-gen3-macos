@@ -83,7 +83,7 @@ def main() -> None:
         "ProgramArguments": ["/private/var/ngpu/bin/tb321fu-diagd"],
         "ProcessType": "Interactive",
         "RunAtLoad": True,
-        "KeepAlive": True,
+        "KeepAlive": {"SuccessfulExit": False},
         "UserName": "root",
         "StandardOutPath": "/private/var/log/tb321fu-diagd.log",
         "StandardErrorPath": "/private/var/log/tb321fu-diagd.log",
