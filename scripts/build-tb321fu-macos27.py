@@ -1144,6 +1144,12 @@ rtc_src = KITS / 'Tb321fuRtc.cpp'
 rtc_obj = compile_cpp(rtc_src, STAGE / 'Tb321fuRtc.o', extra=('-I', str(KITS)))
 pwr_idle_src = KITS / 'Tb321fuPowerIdle.cpp'
 pwr_idle_obj = compile_cpp(pwr_idle_src, STAGE / 'Tb321fuPowerIdle.o', extra=('-I', str(KITS)))
+dualc_src = KITS / 'Tb321fuDualC.cpp'
+dualc_obj = compile_cpp(dualc_src, STAGE / 'Tb321fuDualC.o', extra=('-I', str(KITS)))
+dp_disp_src = KITS / 'Tb321fuDpDisplay.cpp'
+dp_disp_obj = compile_cpp(dp_disp_src, STAGE / 'Tb321fuDpDisplay.o', extra=('-I', str(KITS)))
+dpu_pcc_src = KITS / 'Tb321fuDpuPcc.cpp'
+dpu_pcc_obj = compile_cpp(dpu_pcc_src, STAGE / 'Tb321fuDpuPcc.o', extra=('-I', str(KITS)))
 
 # ---------------------------------------------------------------------------
 # 7. Track C2: Hardware Video Decode (QcomIris VPU 3.3 + AppleVideoToolboxParavirtualizationDriver)
@@ -1404,6 +1410,7 @@ stage_objects = [
     geni_spi_obj, nvt_proto_obj, touch_obj, nvt_fw_obj, buttons_obj,
     geni_obj, bl_obj,
     rpmh_vote_obj, thermal_obj, thermal_lvl_late, cpufreq_obj, dpu_pwr_obj, rtc_obj, pwr_idle_obj,
+    dualc_obj, dp_disp_obj, dpu_pcc_obj,
     aes_late, aes_bind, aes_addr, aes_probe,
     hid_late, hid_bind, hid_addr, hid_probe,
     eth_late, eth_bind, eth_addr,
@@ -1433,6 +1440,9 @@ source_paths = display_sources + [
     KITS / 'PadPlatformLock.h', KITS / 'PadRpmhVote.h', rpmh_vote_src,
     KITS / 'PadThermal.h', thermal_src, thermal_lvl_src, cpufreq_src, KITS / 'Tb321fuDpuPower.h', dpu_pwr_src,
     KITS / 'Tb321fuPowerProto.h', rtc_src, pwr_idle_src,
+    KITS / 'Tb321fuDualCArbiter.h', dualc_src,
+    KITS / 'Tb321fuDpAltMode.h', dp_disp_src,
+    KITS / 'Tb321fuDpuPcc.h', dpu_pcc_src,
     geni_spi_src, nvt_proto_src, touch_src, buttons_src, usb_src,
     KITS / 'Tb321fuBacklight.cpp', GENI_DIR / 'GeniI2c.c', GENI_DIR / 'GeniI2c.h',
 ]

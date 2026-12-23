@@ -259,6 +259,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 @property (strong) NSSegmentedControl *segTouchMode;
 @property (strong) NSButton *btnGameMode;
 @property (strong) NSButton *btnChargeLimit;
+@property (strong) NSButton *btnNightShift;
 @end
 
 @implementation TbStatusDelegate
@@ -274,7 +275,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
 - (void)buildPopover {
     NSViewController *vc = [[NSViewController alloc] init];
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 476)];
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 504)];
     vc.view = root;
 
     NSStackView *stack = [[NSStackView alloc] initWithFrame:NSInsetRect(root.bounds, 14, 12)];
@@ -362,11 +363,22 @@ static OSStatus requestCleanRestartToAndroid(void) {
     [row2 addArrangedSubview:btnDiag];
     [stack addArrangedSubview:row2];
 
+    NSStackView *row3 = [[NSStackView alloc] init];
+    row3.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row3.spacing = 8;
+
+    self.btnNightShift = [NSButton buttonWithTitle:L(@"Night Shift: OFF", @"硬件护眼: 关")
+                                            target:self
+                                            action:@selector(onToggleNightShift:)];
+    self.btnNightShift.bezelStyle = NSBezelStyleRounded;
+    [row3 addArrangedSubview:self.btnNightShift];
+
     NSButton *btnAndroid = [NSButton buttonWithTitle:L(@"Reboot to Android", @"重启回 Android")
                                               target:self
                                               action:@selector(onRebootAndroid:)];
     btnAndroid.bezelStyle = NSBezelStyleRounded;
-    [stack addArrangedSubview:btnAndroid];
+    [row3 addArrangedSubview:btnAndroid];
+    [stack addArrangedSubview:row3];
 
     self.popover = [[NSPopover alloc] init];
     self.popover.behavior = NSPopoverBehaviorTransient;
@@ -479,6 +491,14 @@ static OSStatus requestCleanRestartToAndroid(void) {
             ? [NSString stringWithFormat:L(@"%d%% Cap: ON", @"%d%%充电: 开"), chgCap]
             : L(@"80% Cap: OFF", @"80%充电: 关");
     }
+
+    int nsWarmth = 0;
+    size_t nsz = sizeof(nsWarmth);
+    if (sysctlbyname("kern.tb321fu.nightshift", &nsWarmth, &nsz, NULL, 0) == 0) {
+        self.btnNightShift.title = (nsWarmth > 0)
+            ? [NSString stringWithFormat:L(@"Night Shift: %d%%", @"硬件护眼: %d%%"), nsWarmth]
+            : L(@"Night Shift: OFF", @"硬件护眼: 关");
+    }
 }
 
 - (void)onStatusClick:(id)sender {
@@ -545,6 +565,20 @@ static OSStatus requestCleanRestartToAndroid(void) {
     int next = (cur >= 55 && cur < 100) ? 0 : 80;
     (void)sysctlbyname("kern.tb321fu.charge_limit", NULL, NULL, &next, sizeof(next));
     [self refreshUI];
+}
+
+- (void)onToggleNightShift:(id)sender {
+    (void)sender;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int cur = 0;
+        size_t sz = sizeof(cur);
+        if (sysctlbyname("kern.tb321fu.nightshift", &cur, &sz, NULL, 0) != 0) return;
+        int next = (cur > 0) ? 0 : 55;
+        (void)sysctlbyname("kern.tb321fu.nightshift", NULL, NULL, &next, sizeof(next));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshUI];
+        });
+    });
 }
 
 - (void)onExportDiag:(id)sender {

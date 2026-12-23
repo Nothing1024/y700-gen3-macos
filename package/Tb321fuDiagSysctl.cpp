@@ -49,6 +49,15 @@ unsigned tb321fu_rtc_perf_report(char *out, size_t size) __attribute__((weak_imp
 void tb321fu_power_idle_init(void) __attribute__((weak_import));
 int tb321fu_display_set_sleep(bool asleep) __attribute__((weak_import));
 unsigned tb321fu_power_idle_report(char *out, size_t size) __attribute__((weak_import));
+void tb321fu_dualc_init(void) __attribute__((weak_import));
+int tb321fu_dualc_event(uint32_t port, uint32_t role) __attribute__((weak_import));
+unsigned tb321fu_dualc_report(char *out, size_t size) __attribute__((weak_import));
+void tb321fu_dp_init(void) __attribute__((weak_import));
+unsigned tb321fu_dp_report(char *out, size_t size) __attribute__((weak_import));
+void tb321fu_dpu_pcc_init(void) __attribute__((weak_import));
+int tb321fu_dpu_pcc_set_warmth(uint32_t pct) __attribute__((weak_import));
+uint32_t tb321fu_dpu_pcc_get_warmth(void) __attribute__((weak_import));
+unsigned tb321fu_dpu_pcc_report(char *out, size_t size) __attribute__((weak_import));
 typedef unsigned (*tb321fu_perf_reporter_t)(char *out, size_t size);
 void tb321fu_register_perf_reporter(tb321fu_perf_reporter_t fn);
 
@@ -272,6 +281,9 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 	if (&tb321fu_battery_perf_report && used + 128 < sizeof(buf)) used += tb321fu_battery_perf_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_rtc_perf_report && used + 128 < sizeof(buf)) used += tb321fu_rtc_perf_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_power_idle_report && used + 128 < sizeof(buf)) used += tb321fu_power_idle_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_dualc_report && used + 128 < sizeof(buf)) used += tb321fu_dualc_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_dp_report && used + 128 < sizeof(buf)) used += tb321fu_dp_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_dpu_pcc_report && used + 128 < sizeof(buf)) used += tb321fu_dpu_pcc_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_touch_gesture_report && used + 128 < sizeof(buf)) used += tb321fu_touch_gesture_report(buf + used, sizeof(buf) - used);
 	if (used + 256 < sizeof(buf)) {
 		uint32_t ds[8] = {};
@@ -366,6 +378,21 @@ sysctl_tb321fu_control SYSCTL_HANDLER_ARGS
 		if (&tb321fu_display_set_sleep) {
 			return tb321fu_display_set_sleep(cmd[14] == '1') == 0 ? 0 : EIO;
 		}
+		return ENODEV;
+	}
+	if (!strncmp(cmd, "dualc=", 6) && (cmd[6] == 'a' || cmd[6] == 'b') && cmd[7] == ':') {
+		uint32_t port = (cmd[6] == 'b') ? 1u : 0u;
+		uint32_t role = 99u;
+		const char *rs = cmd + 8;
+		if (!strcmp(rs, "none")) role = 0u;
+		else if (!strcmp(rs, "pd")) role = 1u;
+		else if (!strcmp(rs, "device")) role = 2u;
+		else if (!strcmp(rs, "host")) role = 3u;
+		else if (!strcmp(rs, "dp")) role = 4u;
+		else if (!strcmp(rs, "dp+usb")) role = 5u;
+		if (role > 5u) return EINVAL;
+		strlcpy(gLastControl, cmd, sizeof(gLastControl));
+		if (&tb321fu_dualc_event) return tb321fu_dualc_event(port, role) == 0 ? 0 : EIO;
 		return ENODEV;
 	}
 	if (!strcmp(cmd, "warm_reset")) {
@@ -555,6 +582,21 @@ sysctl_tb321fu_rtc_seconds SYSCTL_HANDLER_ARGS
 	return sysctl_handle_int(oidp, &sec, 0, req);
 }
 
+static int
+sysctl_tb321fu_nightshift SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (&tb321fu_dpu_pcc_get_warmth) ? static_cast<int>(tb321fu_dpu_pcc_get_warmth()) : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val < 0 || val > 100) return EINVAL;
+	if (&tb321fu_dpu_pcc_set_warmth) {
+		return tb321fu_dpu_pcc_set_warmth(static_cast<uint32_t>(val)) == 0 ? 0 : EIO;
+	}
+	return ENODEV;
+}
+
 // Explicit dynamic CTLFLAG_OID2 nodes (no CTLFLAG_PERMANENT, as required by XNU 12377 sysctl_register_oid).
 static struct sysctl_oid_list tb321fu_children;
 static struct sysctl_oid tb321fu_node_oid;
@@ -571,6 +613,7 @@ static struct sysctl_oid tb321fu_touch_gestures_oid;
 static struct sysctl_oid tb321fu_charge_limit_oid;
 static struct sysctl_oid tb321fu_rtc_offset_oid;
 static struct sysctl_oid tb321fu_rtc_seconds_oid;
+static struct sysctl_oid tb321fu_nightshift_oid;
 
 }  // namespace
 
@@ -736,10 +779,23 @@ tb321fu_diag_sysctl_init(void)
 	tb321fu_rtc_seconds_oid.oid_version = SYSCTL_OID_VERSION;
 	sysctl_register_oid(&tb321fu_rtc_seconds_oid);
 
-	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id,touch_*,charge_limit,rtc_offset} (build=%s)\n",
+	tb321fu_nightshift_oid.oid_parent = &tb321fu_children;
+	tb321fu_nightshift_oid.oid_number = OID_AUTO;
+	tb321fu_nightshift_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_nightshift_oid.oid_name = "nightshift";
+	tb321fu_nightshift_oid.oid_handler = sysctl_tb321fu_nightshift;
+	tb321fu_nightshift_oid.oid_fmt = "I";
+	tb321fu_nightshift_oid.oid_descr = "TB321FU hardware DPU PCC Night Shift warmth % (0..100)";
+	tb321fu_nightshift_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_nightshift_oid);
+
+	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id,touch_*,charge_limit,rtc_*,nightshift} (build=%s)\n",
 	       kTb321fuBuildId);
 	if (&tb321fu_rtc_init) tb321fu_rtc_init();
 	if (&tb321fu_power_idle_init) tb321fu_power_idle_init();
+	if (&tb321fu_dualc_init) tb321fu_dualc_init();
+	if (&tb321fu_dp_init) tb321fu_dp_init();
+	if (&tb321fu_dpu_pcc_init) tb321fu_dpu_pcc_init();
 	tb321fu_thermal_start();
 	tb321fu_cpufreq_start();
 }

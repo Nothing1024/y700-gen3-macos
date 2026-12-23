@@ -47,13 +47,20 @@ constexpr uint32_t kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;             // 480
 constexpr uint32_t kTdmPeriodBytes = kPeriodFrames * kTdmChannels * 4u;   // 15360 bytes
 constexpr uint32_t kSlotStride = 16384u;
 constexpr uint32_t kSlots = 8u;
-constexpr uint32_t kBufferBytes = kSlots * kSlotStride;                   // 128 KiB
+constexpr uint32_t kCapOffset = kSlots * kSlotStride;                     // 128 KiB (0x20000)
+constexpr uint32_t kCapSlotStride = 4096u;
+constexpr uint32_t kCapSlots = 16u;                                       // 64 KiB capture region
+constexpr uint32_t kCapBytes = kPeriodFrames * SHENG_AUDIO_IN_CHANNELS * 2u; // 960 bytes (10 ms mono S16)
+constexpr uint32_t kBufferBytes = kCapOffset + kCapSlots * kCapSlotStride;   // 192 KiB (< 0xB7408000 ABL FDT)
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr uint32_t kInFlight = 4u;
 constexpr uint32_t kLeadFrames = 30u * kPeriodFrames;                     // 300 ms
 constexpr uint32_t kKeepMs = 5000u;
 constexpr uint32_t kMsgRing = 64u;
 constexpr uint32_t kMsgMax = 128u;
+constexpr uint32_t kMicUp[2] = { PAD_AR_SG_MIC, PAD_AR_SG_CAPTURE };
+constexpr uint32_t kMicDown[2] = { PAD_AR_SG_CAPTURE, PAD_AR_SG_MIC };
+constexpr uint64_t kLpassTlmm = 0x06e80000ULL;
 
 constexpr uint64_t kGcc = 0x00100000ULL;
 constexpr uint64_t kTlmm = 0x0f100000ULL;
@@ -88,6 +95,11 @@ inline void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
     __asm__ volatile("dsb sy" ::: "memory");
 }
+__attribute__((noinline))
+void lpiWr32(uintptr_t base, uint32_t reg, uint32_t value) {
+    volatile uint32_t *addr = reinterpret_cast<volatile uint32_t *>(base + reg);
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(value), "r"(addr) : "memory");
+}
 
 void cacheClean(const void *p, size_t len) {
     uint64_t ctr = 0;
@@ -112,7 +124,7 @@ uint64_t nowMs() {
 }
 
 struct AudioState {
-    Region gcc, smmu, se0, lowBuf;
+    Region gcc, smmu, se0, lowBuf, lpiTlmm;
     Region pins[10];
     unsigned pinCount = 0;
     GeniI2c bus{};
@@ -141,6 +153,16 @@ struct AudioState {
     uint64_t next = 0, done = 0, first = 0, stopAsked = 0;
     uint32_t inFlight = 0;
     int64_t baseLead = 0;
+
+    // Built-in LPASS digital microphone (opt-in via `audio-mic=1`; CODEC_DMA_SOURCE capture path)
+    bool micReady = false, capturing = false, micFailed = false;
+    uint64_t capNext = 0, capDone = 0, capPos = 0;
+    uint32_t capInFlight = 0;
+    int64_t baseCapture = 0;
+    uint8_t micCmdBuf[GPR_MAX_PACKET]{};
+    volatile int32_t micStage = 0;
+    volatile int32_t capLastStatus = 0;
+    volatile uint32_t capAsked = 0, capBack = 0, capPeak = 0, capStarts = 0, capStops = 0, capResyncs = 0;
 
     volatile int32_t stage = 0;
     volatile int32_t lastStatus = 0;
@@ -235,7 +257,11 @@ bool runCommand(uint32_t length, const uint8_t *packet, uint32_t opcode) {
             gAudio.lastStatus = static_cast<int32_t>(a.status);
             return a.status == 0;
         }
-        if (gAudio.serving && a.opcode == PAD_AR_OP_WRITE_DONE) handleAnswer(a);
+        if (a.opcode == PAD_AR_OP_PRM_REQUEST_DONE && opcode == PAD_AR_OP_PRM_REQUEST) {
+            gAudio.lastStatus = static_cast<int32_t>(a.status);
+            return a.status == 0;
+        }
+        if (gAudio.serving && (a.opcode == PAD_AR_OP_WRITE_DONE || a.opcode == PAD_AR_OP_READ_DONE)) handleAnswer(a);
     }
     gAudio.lastStatus = -60;
     return false;
@@ -279,8 +305,8 @@ void awSleepMs(void *, uint32_t ms) { IOSleep(ms); }
 const Tb321fuAwIo kAwIo = { nullptr, awRead16, awWrite16, awSleepMs };
 
 bool setupBuffer() {
-    // 0xB7000000..0xB7020000 lies in the unused UEFI Kernel gap between KERNEL_EMBED_PAYLOAD_MAX
-    // (0xB7000000) and ABL FDT (0xB7408000) — never adopted by XNU and <4 GiB for ADSP bypass DMA.
+    // 0xB7000000..0xB7030000 (192 KiB: 128 KiB playback + 64 KiB capture) lies in the unused UEFI
+    // Kernel gap between KERNEL_EMBED_PAYLOAD_MAX (0xB7000000) and ABL FDT (0xB7408000).
     uint64_t pa = 0xB7000000ULL;
     PE_parse_boot_argn("audio-pa", &pa, sizeof(pa));
     if ((pa & 0x3fffULL) || pa + kBufferBytes > 0x100000000ULL) return false;
@@ -758,6 +784,170 @@ void stopOutput() {
     gAudio.stops = gAudio.stops + 1;
 }
 
+__attribute__((noinline))
+bool setupMicPath() {
+    // Strictly opt-in (`audio-mic=1`) so default boot never touches unverified LPASS LPI macro MMIO.
+    unsigned micOpt = 0u;
+    PE_parse_boot_argn("audio-mic", &micOpt, sizeof(micOpt));
+    if (!micOpt) { gAudio.micStage = 0; return false; }
+
+    // Step 1: Vote LPASS HW_MACRO + HW_DCODEC + TX/VA core clocks via AudioReach PRM and REQUIRE
+    // success BEFORE mapping or writing LPI TLMM (0x06e80000), preventing unclocked AHB faults.
+    uint8_t *b = gAudio.micCmdBuf;
+    gAudio.micStage = 1;
+    if (!runCommand(pad_ar_prm_vote(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_HW_MACRO, 1), b, PAD_AR_OP_PRM_REQUEST) ||
+        !runCommand(pad_ar_prm_vote(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_HW_DCODEC, 1), b, PAD_AR_OP_PRM_REQUEST) ||
+        !runCommand(pad_ar_prm_clock_attr(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_CLK_TX_CORE_MCLK, 19200000u, 1u), b, PAD_AR_OP_PRM_REQUEST) ||
+        !runCommand(pad_ar_prm_clock_attr(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_CLK_VA_CORE_MCLK, 19200000u, 1u), b, PAD_AR_OP_PRM_REQUEST)) {
+        gAudio.capLastStatus = gAudio.lastStatus;
+        gAudio.micStage = -1;
+        return false;
+    }
+
+    // Step 2: Configure LPI TLMM DMIC01/DMIC23 pins (LPI GPIO 6..9) via Gunyah EL2 ISV=1 writes.
+    gAudio.micStage = 2;
+    if (!mapRegion(kLpassTlmm, 0x10000u, gAudio.lpiTlmm)) {
+        gAudio.micStage = -2;
+        return false;
+    }
+    const uint32_t clkCfg  = (1u << 2) | (3u << 6) | (1u << 9); // func1, 8mA, output-en
+    const uint32_t dataCfg = (1u << 2) | (3u << 6);             // func1, 8mA, input
+    lpiWr32(gAudio.lpiTlmm.va, 6u * 0x1000u, clkCfg);
+    lpiWr32(gAudio.lpiTlmm.va, 7u * 0x1000u, dataCfg);
+    lpiWr32(gAudio.lpiTlmm.va, 8u * 0x1000u, clkCfg);
+    lpiWr32(gAudio.lpiTlmm.va, 9u * 0x1000u, dataCfg);
+
+    const PadArFormat micFmt = { kRate, 16u, static_cast<uint16_t>(SHENG_AUDIO_IN_CHANNELS) };
+    gAudio.micStage = 3;
+    if (!runCommand(pad_ar_open_mic_device(b, GPR_MAX_PACKET, kPort, ++gAudio.token), b, PAD_AR_OP_GRAPH_OPEN)) {
+        gAudio.capLastStatus = gAudio.lastStatus; gAudio.micStage = -3; return false;
+    }
+    gAudio.micStage = 4;
+    if (!runCommand(pad_ar_config_mic_device(b, GPR_MAX_PACKET, kPort, ++gAudio.token, &micFmt, 1u), b, PAD_AR_OP_SET_CFG)) {
+        gAudio.capLastStatus = gAudio.lastStatus; gAudio.micStage = -4; return false;
+    }
+    gAudio.micStage = 5;
+    if (!runCommand(pad_ar_open_capture_stream(b, GPR_MAX_PACKET, kPort, ++gAudio.token), b, PAD_AR_OP_GRAPH_OPEN)) {
+        gAudio.capLastStatus = gAudio.lastStatus; gAudio.micStage = -5; return false;
+    }
+    gAudio.micStage = 6;
+    if (!runCommand(pad_ar_config_capture_stream(b, GPR_MAX_PACKET, kPort, ++gAudio.token, &micFmt), b, PAD_AR_OP_SET_CFG)) {
+        gAudio.capLastStatus = gAudio.lastStatus; gAudio.micStage = -6; return false;
+    }
+    gAudio.micReady = true;
+    gAudio.micStage = 10;
+    return true;
+}
+
+void syncCapture() {
+    const int64_t gap = static_cast<int64_t>(framesNow()) - static_cast<int64_t>(gAudio.capPos);
+    if (gAudio.capDone < 2u * kInFlight) return;
+    if (gAudio.capDone == 2u * kInFlight) { gAudio.baseCapture = gap; return; }
+    constexpr int64_t kDriftLimit = 3 * static_cast<int64_t>(kPeriodFrames);
+    if (gap - gAudio.baseCapture > kDriftLimit || gAudio.baseCapture - gap > kDriftLimit) {
+        const int64_t nextPos = static_cast<int64_t>(gAudio.capPos) + gap - gAudio.baseCapture;
+        gAudio.capPos = (nextPos > 0) ? static_cast<uint64_t>(nextPos) : 0ULL;
+        gAudio.capResyncs = gAudio.capResyncs + 1;
+    }
+}
+
+__attribute__((noinline))
+bool askCapture(uint64_t n) {
+    uint8_t *b = gAudio.micCmdBuf;
+    const uint32_t slot = static_cast<uint32_t>(n % kCapSlots);
+    if (!sendPacket(b, pad_ar_read(b, GPR_MAX_PACKET, kPort, static_cast<uint32_t>(n),
+                                   gAudio.dspAddr + kCapOffset + slot * kCapSlotStride, gAudio.handle, kCapBytes)))
+        return false;
+    gAudio.capAsked = gAudio.capAsked + 1;
+    gAudio.capInFlight++;
+    return true;
+}
+
+__attribute__((noinline))
+void startInput() {
+    if (gAudio.capturing || !gAudio.micReady || gAudio.micFailed) return;
+    uint8_t *b = gAudio.micCmdBuf;
+    for (uint32_t sg : kMicUp) {
+        if (!runCommand(pad_ar_graph_command(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, sg), b, PAD_AR_OP_GRAPH_PREPARE)) {
+            gAudio.capLastStatus = gAudio.lastStatus;
+            gAudio.micFailed = true;
+            __atomic_and_fetch(&gAudio.want, ~static_cast<uint32_t>(ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+            return;
+        }
+    }
+    unsigned startedCount = 0;
+    for (uint32_t sg : kMicUp) {
+        if (!runCommand(pad_ar_graph_command(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_OP_GRAPH_START, sg), b, PAD_AR_OP_GRAPH_START)) {
+            gAudio.capLastStatus = gAudio.lastStatus;
+            for (unsigned j = 0; j < startedCount; ++j) {
+                (void)runCommand(pad_ar_graph_command(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, kMicUp[j]), b, PAD_AR_OP_GRAPH_STOP);
+            }
+            gAudio.micFailed = true;
+            __atomic_and_fetch(&gAudio.want, ~static_cast<uint32_t>(ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+            return;
+        }
+        ++startedCount;
+    }
+    ShengAudioControl *c = gAudio.ctl;
+    gAudio.capPos = framesNow();
+    __atomic_store_n(&c->in_written, gAudio.capPos, __ATOMIC_RELEASE);
+    c->in_frames = 0;
+    memset(gAudio.in, 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
+    gAudio.capNext = gAudio.capDone = 0;
+    gAudio.capInFlight = 0;
+    gAudio.capturing = true;
+    while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+    __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    gAudio.capStarts = gAudio.capStarts + 1;
+}
+
+__attribute__((noinline))
+void stopInput() {
+    if (!gAudio.capturing) return;
+    gAudio.capturing = false;
+    uint8_t *b = gAudio.micCmdBuf;
+    for (uint32_t sg : kMicDown)
+        (void)runCommand(pad_ar_graph_command(b, GPR_MAX_PACKET, kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);
+    __atomic_and_fetch(&gAudio.ctl->state, ~static_cast<uint32_t>(ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+    gAudio.capStops = gAudio.capStops + 1;
+}
+
+__attribute__((noinline))
+void handleCaptured(const PadArAnswer &a) {
+    if (gAudio.capInFlight) gAudio.capInFlight--;
+    gAudio.capLastStatus = static_cast<int32_t>(a.status);
+    if (!gAudio.capturing || a.status != 0u || a.data_bytes == 0u) return;
+    const uint64_t capBase = gAudio.dspAddr + kCapOffset;
+    const uint64_t capEnd  = gAudio.dspAddr + kBufferBytes;
+    if (a.address < capBase || a.address >= capEnd || a.offset >= kCapBytes) return;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t rel = a.address - capBase;
+    const uint32_t slot = static_cast<uint32_t>((rel / kCapSlotStride) % kCapSlots);
+    const uint32_t offset = a.offset & ~1u;
+    const uint32_t bytes = a.data_bytes < (kCapBytes - offset) ? a.data_bytes : (kCapBytes - offset);
+    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapSlotStride + offset);
+    const uint32_t frames = bytes / (SHENG_AUDIO_IN_CHANNELS * 2u);
+    syncCapture();
+    const uint64_t t = gAudio.capPos;
+    uint32_t peak = 0;
+    for (uint32_t i = 0; i < frames; ++i) {
+        const uint32_t idx = static_cast<uint32_t>((t + i) % kRingFrames);
+        const int16_t s0 = src[i];
+        gAudio.in[idx] = s0;
+        const uint32_t a0 = static_cast<uint32_t>(s0 < 0 ? -static_cast<int32_t>(s0) : static_cast<int32_t>(s0));
+        if (a0 > peak) peak = a0;
+    }
+    if (peak > gAudio.capPeak) gAudio.capPeak = peak;
+    gAudio.capPos = t + frames;
+    __atomic_store_n(&gAudio.ctl->in_written, gAudio.capPos, __ATOMIC_RELEASE);
+    gAudio.capDone++;
+    gAudio.capBack = gAudio.capBack + 1;
+    gAudio.ctl->in_frames = gAudio.ctl->in_frames + frames;
+    if (gAudio.capturing) {
+        while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+    }
+}
+
 void handleAnswer(const PadArAnswer &a) {
     if (a.opcode == PAD_AR_OP_WRITE_DONE) {
         gAudio.donePeriods = gAudio.donePeriods + 1;
@@ -773,6 +963,8 @@ void handleAnswer(const PadArAnswer &a) {
                 gAudio.statusRead = true;
             }
         }
+    } else if (a.opcode == PAD_AR_OP_READ_DONE) {
+        handleCaptured(a);
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
         gAudio.lastStatus = static_cast<int32_t>(a.status);
     }
@@ -837,14 +1029,19 @@ void audioThread(void *, wait_result_t) {
     setStage(52);
     if (!openGraphs()) return;
 
+    // Non-fatal built-in digital mic bring-up: speaker output stays ready even if mic graph is skipped/unavailable.
+    const bool micOk = setupMicPath();
+
     setStage(56);
     if (!publishService()) { setStage(-58); return; }
-    __atomic_or_fetch(&gAudio.ctl->state, ShengAudioOutputReady, __ATOMIC_RELEASE);
+    uint32_t readyBits = ShengAudioOutputReady;
+    if (micOk) readyBits |= ShengAudioInputReady;
+    __atomic_or_fetch(&gAudio.ctl->state, readyBits, __ATOMIC_RELEASE);
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     gAudio.bootMs = static_cast<uint32_t>(nowMs() - start);
     setStage(60);
-    printf("[TB321FU-AUDIO] ready in %u ms (amps=0x%x handle=0x%x)\n",
-           gAudio.bootMs, gAudio.ampsFound, gAudio.handle);
+    printf("[TB321FU-AUDIO] ready in %u ms (amps=0x%x handle=0x%x mic=%d)\n",
+           gAudio.bootMs, gAudio.ampsFound, gAudio.handle, gAudio.micStage);
 
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
@@ -857,8 +1054,13 @@ void audioThread(void *, wait_result_t) {
             gAudio.stopAsked = 0;
             stopOutput();
         }
+        if (want & ShengAudioInputRunning) {
+            if (!gAudio.capturing && gAudio.micReady) startInput();
+        } else if (gAudio.capturing) {
+            stopInput();
+        }
         PadArAnswer a{};
-        if (nextAnswer(a, gAudio.running ? 50 : 250)) handleAnswer(a);
+        if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 50 : 250)) handleAnswer(a);
     }
 }
 } // namespace
@@ -877,8 +1079,13 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     switch (selector) {
     case ShengAudioStartOutput: __atomic_or_fetch(&gAudio.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
     case ShengAudioStopOutput:  __atomic_and_fetch(&gAudio.want, ~static_cast<uint32_t>(ShengAudioOutputRunning), __ATOMIC_ACQ_REL); break;
-    case ShengAudioStartInput:  return -1;
-    case ShengAudioStopInput:   return 0;
+    case ShengAudioStartInput:
+        if (!gAudio.micReady || gAudio.micFailed) return -1;
+        __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+        break;
+    case ShengAudioStopInput:
+        __atomic_and_fetch(&gAudio.want, ~static_cast<uint32_t>(ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+        break;
     default:                    return -1;
     }
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
@@ -909,12 +1116,13 @@ extern "C" unsigned tb321fu_audio_report(char *out, size_t room) {
         ? reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gAudio.ctl) + SHENG_AUDIO_DIAG_OFFSET)
         : nullptr;
     const int n = snprintf(out, room,
-        "TB321FU audio: stage=%d rails=0x%x pa=0x%llx smmu=0x%x bus=0x%x i2c_fail=%u amps=0x%x ids=(%04x,%04x) lock=0x%x sysst=(%04x,%04x) handle=0x%x status=%d ans=%u sent=%u done=%u starts=%u stops=%u peak=%u svc=%d opens=%d reqs=%d clk=%llu/%u writes=%u vol=%u boot_ms=%u\n",
+        "TB321FU audio: stage=%d rails=0x%x pa=0x%llx smmu=0x%x bus=0x%x i2c_fail=%u amps=0x%x ids=(%04x,%04x) lock=0x%x sysst=(%04x,%04x) handle=0x%x status=%d ans=%u sent=%u done=%u starts=%u stops=%u peak=%u mic=(st=%d ask=%u back=%u pk=%u err=%d) svc=%d opens=%d reqs=%d clk=%llu/%u writes=%u vol=%u boot_ms=%u\n",
         st, gAudio.audioRails, static_cast<unsigned long long>(gAudio.bufferPa), gAudio.smmuMask, gAudio.busCfg,
         gAudio.i2cFail, gAudio.ampsFound, gAudio.ampIds[0], gAudio.ampIds[1],
         gAudio.ampsLocked, gAudio.ampSysst[0], gAudio.ampSysst[1],
         gAudio.handle, gAudio.lastStatus, gAudio.answers, gAudio.sentPeriods, gAudio.donePeriods,
         gAudio.starts, gAudio.stops, gAudio.peakOut,
+        gAudio.micStage, gAudio.capAsked, gAudio.capBack, gAudio.capPeak, gAudio.capLastStatus,
         native_audio_service[0], native_audio_service[1], native_audio_service[3],
         static_cast<unsigned long long>(native_audio_clock[0]),
         diag ? diag->host_clock : 0u, diag ? diag->writes : 0u, diag ? diag->volume_milli : 0u,

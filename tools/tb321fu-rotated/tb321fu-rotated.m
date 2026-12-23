@@ -14,6 +14,7 @@
 //   tb321fu-rotated --stderr
 #import <Foundation/Foundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/hid/IOHIDManager.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <notify.h>
@@ -207,6 +208,128 @@ static void savePrefTargetDegrees(int degrees) {
     }
 }
 
+static bool readPrefAutoRotate(void) {
+    CFStringRef domain = CFSTR(APP_DOMAIN);
+    CFPreferencesAppSynchronize(domain);
+    Boolean valid = false;
+    Boolean val = CFPreferencesGetAppBooleanValue(CFSTR("AutoRotate"), domain, &valid);
+    return valid && val;
+}
+
+typedef struct {
+    int32_t currentDeg;
+    int32_t candidateDeg;
+    uint32_t stableSamples;
+} TbImuFilter;
+
+static TbImuFilter gImu = { 270, -1, 0 };
+static int32_t gImuAxes[3] = { 0, 0, 0 };
+static uint8_t gImuMask = 0;
+static bool gAutoRotateEnabled = false;
+static IOHIDManagerRef gImuHidMgr = NULL;
+
+static bool imuFilterSample(TbImuFilter *f, int32_t gx, int32_t gy, int32_t gz, int32_t *outDeg) {
+    if (gx > 1300 || gx < -1300 || gy > 1300 || gy < -1300 || gz > 1300 || gz < -1300) {
+        f->stableSamples = 0; f->candidateDeg = -1; return false;
+    }
+    int64_t norm2 = (int64_t)gx * gx + (int64_t)gy * gy + (int64_t)gz * gz;
+    if (norm2 < 750LL * 750LL || norm2 > 1250LL * 1250LL) {
+        f->stableSamples = 0; f->candidateDeg = -1; return false;
+    }
+    int32_t ax = gx < 0 ? -gx : gx;
+    int32_t ay = gy < 0 ? -gy : gy;
+    int32_t az = gz < 0 ? -gz : gz;
+    if (az > 640) { f->stableSamples = 0; f->candidateDeg = -1; return false; }
+    int32_t cand = -1;
+    if (ay >= 680 && ay > ax + 230) cand = (gy > 0) ? 0 : 180;
+    else if (ax >= 680 && ax > ay + 230) cand = (gx > 0) ? 270 : 90;
+    else { f->stableSamples = 0; f->candidateDeg = -1; return false; }
+    if (cand == f->currentDeg) { f->candidateDeg = cand; f->stableSamples = 0; return false; }
+    if (cand != f->candidateDeg) { f->candidateDeg = cand; f->stableSamples = 1; return false; }
+    if (++f->stableSamples < 5u) return false;
+    // Do not advance currentDeg yet; caller commits currentDeg only after applyRotation succeeds.
+    f->stableSamples = 0;
+    if (outDeg) *outDeg = cand;
+    return true;
+}
+
+static void onImuHidValue(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
+    (void)ctx; (void)sender;
+    if (result != kIOReturnSuccess || !value || !gAutoRotateEnabled) return;
+    IOHIDElementRef el = IOHIDValueGetElement(value);
+    if (!el) return;
+    uint32_t page = IOHIDElementGetUsagePage(el);
+    uint32_t usage = IOHIDElementGetUsage(el);
+    if (page != 0x20u) return;
+    int32_t mg = (int32_t)IOHIDValueGetIntegerValue(value);
+    if (usage == 0x0453u) { gImuAxes[0] = mg; gImuMask |= 1u; }
+    else if (usage == 0x0454u) { gImuAxes[1] = mg; gImuMask |= 2u; }
+    else if (usage == 0x0455u) { gImuAxes[2] = mg; gImuMask |= 4u; }
+    else return;
+    if (gImuMask != 7u) return;
+    gImuMask = 0u;
+    int32_t nextDeg = -1;
+    if (imuFilterSample(&gImu, gImuAxes[0], gImuAxes[1], gImuAxes[2], &nextDeg)) {
+        if (!onConsole()) return;
+        CGDirectDisplayID d = panelDisplay();
+        if (d && degreesShown(d) != nextDeg) {
+            char why[160] = {};
+            int ok = applyRotation(d, nextDeg, why, sizeof(why));
+            if (ok) {
+                gImu.currentDeg = nextDeg;
+                savePrefTargetDegrees(nextDeg);
+            }
+            note("imu-autorotate -> %d ok=%d (%s)", nextDeg, ok, why);
+        } else if (d) {
+            gImu.currentDeg = nextDeg;
+        }
+    }
+}
+
+static void updateImuAutoRotateMonitoring(void) {
+    bool want = readPrefAutoRotate();
+    gAutoRotateEnabled = want;
+    if (want && !gImuHidMgr) {
+        CGDirectDisplayID d = panelDisplay();
+        int cur = degreesShown(d);
+        gImu.currentDeg = validDegrees(cur) ? cur : 270;
+        gImu.candidateDeg = -1;
+        gImu.stableSamples = 0;
+        gImuMask = 0;
+        IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+        if (mgr) {
+            NSArray *matches = @[
+                @{ @kIOHIDDeviceUsagePageKey: @(0x20), @kIOHIDDeviceUsageKey: @(0x73) },
+                @{ @kIOHIDDeviceUsagePageKey: @(0xff0c), @kIOHIDDeviceUsageKey: @(0x03) },
+            ];
+            IOHIDManagerSetDeviceMatchingMultiple(mgr, (__bridge CFArrayRef)matches);
+            IOHIDManagerRegisterInputValueCallback(mgr, onImuHidValue, NULL);
+            IOReturn rc = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
+            if (rc == kIOReturnSuccess) {
+                IOHIDManagerSetDispatchQueue(mgr, dispatch_get_main_queue());
+                IOHIDManagerSetCancelHandler(mgr, ^{
+                    CFRelease(mgr);
+                });
+                IOHIDManagerActivate(mgr);
+                gImuHidMgr = mgr;
+                note("imu-autorotate: HID accelerometer listener armed (GCD)");
+            } else {
+                CFRelease(mgr);
+                note("imu-autorotate: HID open rc=0x%x", rc);
+            }
+        }
+    } else if (!want && gImuHidMgr) {
+        IOHIDManagerRef old = gImuHidMgr;
+        gImuHidMgr = NULL;
+        gImuMask = 0;
+        gImu.candidateDeg = -1;
+        gImu.stableSamples = 0;
+        IOHIDManagerClose(old, kIOHIDOptionsTypeNone);
+        IOHIDManagerCancel(old);
+        note("imu-autorotate: listener stopped");
+    }
+}
+
 static void syncOrientation(const char *trigger) {
     if (!onConsole()) return;
     CGDirectDisplayID d = panelDisplay();
@@ -218,12 +341,14 @@ static void syncOrientation(const char *trigger) {
     int target = readPrefTargetDegrees(&hasPref);
     int cur = degreesShown(d);
     if (cur == target) {
+        gImu.currentDeg = cur;
         syncKernelTouchRot(cur);
         note("trigger=%s display=%#x already=%d (pref=%d)", trigger, d, cur, hasPref ? 1 : 0);
         return;
     }
     char why[200] = {};
     int ok = applyRotation(d, target, why, sizeof(why));
+    if (ok) gImu.currentDeg = target;
     note("trigger=%s display=%#x %d->%d ok=%d (%s) bounds=%zux%zu",
          trigger, d, cur, target, ok, why, CGDisplayPixelsWide(d), CGDisplayPixelsHigh(d));
 }
@@ -331,6 +456,7 @@ int main(int argc, char **argv) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             syncOrientation("startup");
+            updateImuAutoRotateMonitoring();
             // Second pass in case display finished attaching slightly after LoginWindow/Aqua launch.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)),
                            dispatch_get_main_queue(), ^{
@@ -342,12 +468,14 @@ int main(int argc, char **argv) {
         notify_register_dispatch(PREFS_NOTIFY, &token, dispatch_get_main_queue(), ^(int t) {
             (void)t;
             syncOrientation("prefs-notify");
+            updateImuAutoRotateMonitoring();
         });
 
         signal(SIGHUP, SIG_IGN);
         dispatch_source_t hup = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(hup, ^{
             syncOrientation("sighup");
+            updateImuAutoRotateMonitoring();
         });
         dispatch_resume(hup);
 
