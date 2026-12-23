@@ -18,6 +18,9 @@
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 #include "WifiFirmware.h"
+#include "Tb321fuWifiRoam.h"
+
+extern "C" bool tb321fu_display_is_asleep(void) __attribute__((weak_import));
 
 extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
@@ -62,6 +65,19 @@ char startupMessage[144];
 char dpRxState[240], dpTxReasons[160], dpRingState[200], dpLinkState[128];
 char dpFailDump[640], dpStallDump[640];
 unsigned stallRecoveries, bootRetries;
+struct WifiPolicySnap {
+    bool roamEnabled;
+    tb_wifi::RoamState roam;
+    tb_wifi::PsState ps;
+    tb_wifi::AwdlScaffold awdl;
+};
+tb_wifi::RoamState gRoam{};
+tb_wifi::PsState gPs{};
+tb_wifi::AwdlScaffold gAwdl{};
+WifiPolicySnap gPolicySnap{};
+nw_bss_info gRoamBssTmp{};
+tb_wifi::RoamCandidate gRoamCands[16]{};
+bool gRoamEnabled = false;
 constexpr unsigned kBootMsgCap = 64;
 struct BootMessage { unsigned seq; char line[128]; };
 BootMessage bootMessages[kBootMsgCap]{};
@@ -117,6 +133,10 @@ void snapshotDpState() {
     memcpy(dpTxReasons, tx, sizeof(dpTxReasons));
     memcpy(dpRingState, ring, sizeof(dpRingState));
     memcpy(dpLinkState, link, sizeof(dpLinkState));
+    gPolicySnap.roamEnabled = gRoamEnabled;
+    gPolicySnap.roam = gRoam;
+    gPolicySnap.ps = gPs;
+    gPolicySnap.awdl = gAwdl;
     __atomic_add_fetch(&dpSnapGen, 1u, __ATOMIC_RELEASE);
 }
 
@@ -247,6 +267,29 @@ extern "C" int opd2404_wifi_is_up(void) {
     return station.state == NW_STA_UP ? 1 : 0;
 }
 
+__attribute__((noinline))
+static unsigned formatWifiRoamReport(char *out, size_t cap) {
+    if (!out || cap < 64u) return 0u;
+    WifiPolicySnap polSnap{};
+    unsigned dpBefore = __atomic_load_n(&dpSnapGen, __ATOMIC_ACQUIRE);
+    if (!(dpBefore & 1)) {
+        polSnap = gPolicySnap;
+    }
+    if (dpBefore != __atomic_load_n(&dpSnapGen, __ATOMIC_ACQUIRE)) {
+        memset(&polSnap, 0, sizeof(polSnap));
+    }
+    const int rn = snprintf(out, cap,
+        "TB321FU ath12k roam: en=%u rssi=%d trig=%u cands=%u best=(%u:%d@%uMHz) ps=(en=%u in=%u ent=%u ex=%u) awdl=(probed=%u dbs=%u recv=%u ch=%u)\n",
+        polSnap.roamEnabled ? 1u : 0u, polSnap.roam.lastRssiDbm, polSnap.roam.scansTriggered,
+        polSnap.roam.candidatesFound, polSnap.roam.hasBestCand ? 1u : 0u,
+        polSnap.roam.bestCandRssiDbm, polSnap.roam.bestCandFreqMhz,
+        polSnap.ps.enabled ? 1u : 0u, polSnap.ps.inPowerSave ? 1u : 0u,
+        polSnap.ps.entries, polSnap.ps.exits,
+        polSnap.awdl.probed ? 1u : 0u, polSnap.awdl.dbsSupported ? 1u : 0u,
+        static_cast<unsigned>(polSnap.awdl.recvMode), polSnap.awdl.socialChan5g);
+    return (rn > 0 && static_cast<size_t>(rn) < cap) ? static_cast<unsigned>(rn) : 0u;
+}
+
 static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsigned maxRecentLogs) {
     const unsigned stage = __atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE);
     if (!stage) return 0;
@@ -265,7 +308,9 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         memcpy(failDump, dpFailDump, sizeof(failDump));
         memcpy(stallDump, dpStallDump, sizeof(stallDump));
     }
-    if (dpBefore != __atomic_load_n(&dpSnapGen, __ATOMIC_ACQUIRE)) { rx[0] = tx[0] = ring[0] = link[0] = failDump[0] = stallDump[0] = 0; }
+    if (dpBefore != __atomic_load_n(&dpSnapGen, __ATOMIC_ACQUIRE)) {
+        rx[0] = tx[0] = ring[0] = link[0] = failDump[0] = stallDump[0] = 0;
+    }
     nw_wifi_status station{};
     nw_control_stats control{};
     if (stage >= 4) nw_wifi_status_get(&station);
@@ -295,6 +340,7 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         rx, tx, ring, link, message);
     if (n <= 0 || size_t(n) >= room) return 0;
     unsigned used = static_cast<unsigned>(n);
+    used += formatWifiRoamReport(text + used, room - used);
     const unsigned count = __atomic_load_n(&bootCount, __ATOMIC_ACQUIRE);
     if (!consumeLogs && count && maxRecentLogs) {
         unsigned start = count > maxRecentLogs ? count - maxRecentLogs + 1 : 1;
@@ -432,13 +478,75 @@ extern "C" void opd2404_wifi_start(void) {
     uint64_t quietSince = 0, nextDpSnap = 0;
     uint32_t quietState = UINT32_MAX;
     unsigned lastWake = 0;
+    uint32_t lastFrames = nw_wifi_stats.frames;
+    bool activitySinceSnap = false;
+    unsigned roamOpt = 0u, psOpt = 0u, awdlOpt = 0u;
+    PE_parse_boot_argn("wifi-roam", &roamOpt, sizeof(roamOpt));
+    PE_parse_boot_argn("wifi-ps", &psOpt, sizeof(psOpt));
+    PE_parse_boot_argn("awdl", &awdlOpt, sizeof(awdlOpt));
+    gRoamEnabled = (roamOpt != 0u);
+    tb_wifi::roamInit(gRoam);
+    tb_wifi::psInit(gPs, psOpt != 0u);
+    if (awdlOpt) {
+        nw_wifi_status stInit{};
+        nw_wifi_status_get(&stInit);
+        // Passive receive-off capability scaffold only (WCN7850 20070c18 DBS = false unless proven).
+        tb_wifi::awdlInitPassive(gAwdl, stInit.mac, "CN", false);
+    }
+    snapshotDpState();
     msiProgramAndAttach();
     for (;;) {
         maybeActivateMsiMode();
         const int busy = nw_wifi_step();
+        if (busy || nw_wifi_stats.frames != lastFrames) {
+            activitySinceSnap = true;
+            lastFrames = nw_wifi_stats.frames;
+        }
         const uint64_t nowSnap = pNow();
         if (nowSnap >= nextDpSnap) {
             nextDpSnap = nowSnap + 500;
+            nw_wifi_status rs{};
+            nw_wifi_status_get(&rs);
+            const bool linkedNow = (rs.state == NW_STA_UP);
+            const bool dispAsleep = (&tb321fu_display_is_asleep) ? tb321fu_display_is_asleep() : false;
+            (void)tb_wifi::psStep(gPs, linkedNow, activitySinceSnap, dispAsleep, nowSnap);
+            const bool wasBusy = activitySinceSnap;
+            activitySinceSnap = false;
+            if (gRoamEnabled) {
+                if (!linkedNow) {
+                    (void)tb_wifi::roamOnRssiSample(gRoam, false, 0, nowSnap);
+                } else {
+                    const size_t ssidLen = rs.ssid_len <= sizeof(rs.ssid) ? rs.ssid_len : sizeof(rs.ssid);
+                    if (!dispAsleep && !wasBusy &&
+                        tb_wifi::roamOnRssiSample(gRoam, true, rs.signal_dbm, nowSnap) && ssidLen > 0u) {
+                        // Channel-scoped 5 GHz roam probe (avoids 16 s all-band off-channel stall).
+                        static const uint32_t kRoamFreqs5g[] = { 5180u, 5200u, 5220u, 5240u, 5745u, 5765u, 5785u, 5805u, 5825u };
+                        (void)nw_wifi_scan_frequencies(rs.ssid, ssidLen, kRoamFreqs5g,
+                                                       sizeof(kRoamFreqs5g) / sizeof(kRoamFreqs5g[0]));
+                    }
+                    if (rs.signal_dbm < tb_wifi::kRoamTriggerDbm && ssidLen > 0u) {
+                        const int bssCnt = nw_wifi_bss_count();
+                        size_t candN = 0u;
+                        for (int bi = 0; bi < bssCnt && candN < 16u; ++bi) {
+                            if (nw_wifi_bss_get(bi, &gRoamBssTmp) != 0) continue;
+                            if (gRoamBssTmp.ssid_len != ssidLen ||
+                                memcmp(gRoamBssTmp.ssid, rs.ssid, ssidLen) != 0 ||
+                                memcmp(gRoamBssTmp.bssid, rs.bssid, 6u) == 0) {
+                                continue;
+                            }
+                            tb_wifi::RoamCandidate &c = gRoamCands[candN++];
+                            memcpy(c.bssid, gRoamBssTmp.bssid, 6u);
+                            c.freqMhz = gRoamBssTmp.freq_mhz;
+                            c.rssiDbm = gRoamBssTmp.signal_dbm;
+                            c.ageMs = gRoamBssTmp.age_ms;
+                            c.ssidMatch = true;
+                        }
+                        if (candN > 0u) {
+                            (void)tb_wifi::roamSelectBest(gRoam, rs.bssid, rs.freq_mhz, rs.signal_dbm, gRoamCands, candN);
+                        }
+                    }
+                }
+            }
             snapshotDpState();
         }
         if (busy) {

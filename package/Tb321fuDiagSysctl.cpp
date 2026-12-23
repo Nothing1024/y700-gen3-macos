@@ -58,6 +58,8 @@ void tb321fu_dpu_pcc_init(void) __attribute__((weak_import));
 int tb321fu_dpu_pcc_set_warmth(uint32_t pct) __attribute__((weak_import));
 uint32_t tb321fu_dpu_pcc_get_warmth(void) __attribute__((weak_import));
 unsigned tb321fu_dpu_pcc_report(char *out, size_t size) __attribute__((weak_import));
+void tb321fu_cam_probe_init(void) __attribute__((weak_import));
+unsigned tb321fu_cam_report(char *out, size_t size) __attribute__((weak_import));
 typedef unsigned (*tb321fu_perf_reporter_t)(char *out, size_t size);
 void tb321fu_register_perf_reporter(tb321fu_perf_reporter_t fn);
 
@@ -284,6 +286,7 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 	if (&tb321fu_dualc_report && used + 128 < sizeof(buf)) used += tb321fu_dualc_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_dp_report && used + 128 < sizeof(buf)) used += tb321fu_dp_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_dpu_pcc_report && used + 128 < sizeof(buf)) used += tb321fu_dpu_pcc_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_cam_report && used + 128 < sizeof(buf)) used += tb321fu_cam_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_touch_gesture_report && used + 128 < sizeof(buf)) used += tb321fu_touch_gesture_report(buf + used, sizeof(buf) - used);
 	if (used + 256 < sizeof(buf)) {
 		uint32_t ds[8] = {};
@@ -796,6 +799,7 @@ tb321fu_diag_sysctl_init(void)
 	if (&tb321fu_dualc_init) tb321fu_dualc_init();
 	if (&tb321fu_dp_init) tb321fu_dp_init();
 	if (&tb321fu_dpu_pcc_init) tb321fu_dpu_pcc_init();
+	if (&tb321fu_cam_probe_init) tb321fu_cam_probe_init();
 	tb321fu_thermal_start();
 	tb321fu_cpufreq_start();
 }

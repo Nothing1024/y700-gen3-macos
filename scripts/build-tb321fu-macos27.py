@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build TB321FU macOS 27.3 (26C5035r) arm64e board archives.
 
 Produces:
@@ -116,8 +117,9 @@ def sdk_path():
     except Exception:
         pass
     # The iOS SDK comes from the device repository's toolchain cache, next to the core checkout.
+    dev_root = Path(os.environ.get('UNIXNU_DEVICE', str(ROOT))).resolve()
     for candidate in (os.environ.get('UNIXNU_IOS_SDKROOT'),
-                      '/Users/nothing/Y700刷机资料库/unixnu/clt-ios-toolchain/iPhoneOS.sdk'):
+                      str(dev_root.parent / 'clt-ios-toolchain/iPhoneOS.sdk')):
         if candidate and Path(candidate).is_dir():
             return str(candidate)
     raise SystemExit('iPhoneOS SDK not found for assembly compilation')
@@ -1150,6 +1152,8 @@ dp_disp_src = KITS / 'Tb321fuDpDisplay.cpp'
 dp_disp_obj = compile_cpp(dp_disp_src, STAGE / 'Tb321fuDpDisplay.o', extra=('-I', str(KITS)))
 dpu_pcc_src = KITS / 'Tb321fuDpuPcc.cpp'
 dpu_pcc_obj = compile_cpp(dpu_pcc_src, STAGE / 'Tb321fuDpuPcc.o', extra=('-I', str(KITS)))
+cam_probe_src = KITS / 'Tb321fuCamProbe.cpp'
+cam_probe_obj = compile_cpp(cam_probe_src, STAGE / 'Tb321fuCamProbe.o', extra=('-I', str(KITS)))
 
 # ---------------------------------------------------------------------------
 # 7. Track C2: Hardware Video Decode (QcomIris VPU 3.3 + AppleVideoToolboxParavirtualizationDriver)
@@ -1410,7 +1414,7 @@ stage_objects = [
     geni_spi_obj, nvt_proto_obj, touch_obj, nvt_fw_obj, buttons_obj,
     geni_obj, bl_obj,
     rpmh_vote_obj, thermal_obj, thermal_lvl_late, cpufreq_obj, dpu_pwr_obj, rtc_obj, pwr_idle_obj,
-    dualc_obj, dp_disp_obj, dpu_pcc_obj,
+    dualc_obj, dp_disp_obj, dpu_pcc_obj, cam_probe_obj,
     aes_late, aes_bind, aes_addr, aes_probe,
     hid_late, hid_bind, hid_addr, hid_probe,
     eth_late, eth_bind, eth_addr,
@@ -1443,6 +1447,8 @@ source_paths = display_sources + [
     KITS / 'Tb321fuDualCArbiter.h', dualc_src,
     KITS / 'Tb321fuDpAltMode.h', dp_disp_src,
     KITS / 'Tb321fuDpuPcc.h', dpu_pcc_src,
+    KITS / 'Tb321fuWifiRoam.h', KITS / 'Tb321fuWifiRuntime.cpp',
+    KITS / 'Tb321fuIspCore.h', cam_probe_src,
     geni_spi_src, nvt_proto_src, touch_src, buttons_src, usb_src,
     KITS / 'Tb321fuBacklight.cpp', GENI_DIR / 'GeniI2c.c', GENI_DIR / 'GeniI2c.h',
 ]
