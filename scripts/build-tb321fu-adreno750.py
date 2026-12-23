@@ -27,21 +27,16 @@ WORK = ROOT / "build/tb321fu-adreno750"
 OUT.mkdir(parents=True, exist_ok=True)
 WORK.mkdir(parents=True, exist_ok=True)
 
-DEVICE = Path(os.environ.get("UNIXNU_DEVICE", Path(__file__).resolve().parents[1])).resolve()
-WORKSPACE = DEVICE.parent
-UNIXNU_CORE = Path(os.environ.get("UNIXNU_CORE", str(WORKSPACE / "refs/UniXNU"))).resolve()
-QVANISE = Path(os.environ.get("UNIXNU_QVANISE", str(WORKSPACE / "refs/UniXNU-qvanise/kernel"))).resolve()
+UNIXNU_CORE = Path("/Users/nothing/Y700刷机资料库/unixnu/refs/UniXNU")
+QVANISE = Path("/Users/nothing/Y700刷机资料库/unixnu/refs/UniXNU-qvanise/kernel")
 if not (QVANISE / "gmu/clock/Nt01GmuResources.cpp").is_file():
-    raise SystemExit(f"Missing qvanise reference tree at {QVANISE} (set UNIXNU_QVANISE to override)")
+    raise SystemExit(f"Missing qvanise reference tree at {QVANISE}")
 
 GPU_GEN = ROOT / "kits/tb321fu/gpu_gen"
 if not (GPU_GEN / "FirmwareBytes.inc").is_file():
-    GPU_GEN = DEVICE / "package/gpu_gen"
+    GPU_GEN = Path("/Users/nothing/Y700刷机资料库/unixnu/UniXNU-tb321fu/package/gpu_gen")
 if not (GPU_GEN / "FirmwareBytes.inc").is_file():
-    raise SystemExit(
-        "Missing gpu_gen/FirmwareBytes.inc — extract proprietary Adreno blobs per proprietary-files.txt "
-        "and run scripts/stage-tb321fu-adreno-fw.py first"
-    )
+    raise SystemExit("Missing gpu_gen/FirmwareBytes.inc — run stage-tb321fu-adreno-fw.py first")
 
 sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
 from native_prelink import macho as _ordinary_macho  # noqa: E402
@@ -162,7 +157,7 @@ def prepare_tb321fu_gmu_overrides() -> Path:
     shutil.copy2(QVANISE / "gmu/nt01-staged-tables.h", ov / "nt01-staged-tables.h")
     shutil.copy2(QVANISE / "gmu/gfx-route-incoming.inc", ov / "gfx-route-incoming.inc")
 
-    # 0) Read-only Adreno SMMU handoff on TB321FU. No global control writes.
+    # 0) Read-only Adreno SMMU handoff on HA24ZP0J. No global control writes.
     gr = ov / "gfx-route-incoming.inc"
     if hashlib.sha256(gr.read_bytes()).hexdigest()!='ec8a3a81ff174c32859d78199ec4027d301440b751110e112e1d008a52994866':
         raise SystemExit('Review the incoming Adreno SMMU route')
@@ -180,6 +175,21 @@ def prepare_tb321fu_gmu_overrides() -> Path:
         raise SystemExit("Could not locate rscLegacyConsumersOff() in RscCapabilities.inc")
     rsc_txt = rsc_txt[: m_rsc.start()] + "bool rscLegacyConsumersOff()\n{\n    return true;\n}" + rsc_txt[m_rsc.end() :]
     rsc_cap.write_text(rsc_txt, encoding="utf-8")
+
+    # 0c) Align CP_PROTECT slots 0x865 and 0x872 with upstream Linux a730/a750_protect
+    #     so userspace PM4 init (UniXNU/NativeMetal ib_writer.cpp) can write non-security
+    #     render tuning registers RB_UNKNOWN_8E79 (0x08e79) and TPL1_DBG_ECO_CNTL1 (0x0b602)
+    #     without triggering a fatal HWSCHED CP_PROTECT fault.
+    gv_inc = ov / "clock/Nt01GmuGetValue.inc"
+    gv_txt = gv_inc.read_text(encoding="utf-8")
+    for old_prot, new_prot in (
+        ("{0x865,0x08e79,0x09100,1}", "{0x865,0x08e80,0x09100,1}"),
+        ("{0x872,0x0b602,0x0b607,1}", "{0x872,0x0b604,0x0b607,1}"),
+    ):
+        if old_prot not in gv_txt:
+            raise SystemExit(f"Could not locate CP_PROTECT entry {old_prot} in Nt01GmuGetValue.inc")
+        gv_txt = gv_txt.replace(old_prot, new_prot, 1)
+    gv_inc.write_text(gv_txt, encoding="utf-8")
 
     # 1) Neutralize RedMagic OLED panel / Hall sensor service
     hw = ov / "clock/Nt01Hwsched.inc"
@@ -243,16 +253,44 @@ namespace Nt01Hwsched {''', 1)
         '    accelerator->setProperty("MetalPluginClassName", "M2ADevice");\n'
     )
     new_pub_props = (
-        '    accelerator->setProperty("MetalPluginName", "Metal2Adreno");\n'
-        '    accelerator->setProperty("NativeSandboxGrantProcess", "*");\n'
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
-        '    accelerator->setProperty("MetalPluginClassName", "M2AMacDiscoveryDevice");\n'
+        '    char metalSel[16] = {};\n'
+        '    const char *pluginName = "NativeAdrenoMetal";\n'
+        '    const char *pluginClass = "NativeAdrenoMetalDevice";\n'
+        '    if (PE_parse_boot_arg_str("tb321fu-metal", metalSel, int(sizeof(metalSel)))) {\n'
+        '        if (strcmp(metalSel, "m2a") == 0) {\n'
+        '            pluginName = "Metal2Adreno";\n'
+        '            pluginClass = "M2AMacDiscoveryDevice";\n'
+        '        } else if (strcmp(metalSel, "turnip") == 0) {\n'
+        '            pluginName = "AdrenoMetal";\n'
+        '            pluginClass = "NativeAdrenoMetalDevice";\n'
+        '        }\n'
+        '    }\n'
+        '    IOLog("TB321FU publishMetal: plugin=%s class=%s (tb321fu-metal=%s)\\n",\n'
+        '          pluginName, pluginClass, metalSel[0] ? metalSel : "default");\n'
+        '    accelerator->setProperty("MetalPluginName", pluginName);\n'
+        '    accelerator->setProperty("NativeSandboxGrantProcess", "*");\n'
+        '    accelerator->setProperty("MetalPluginClassName", pluginClass);\n'
         '    accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");\n'
         '    accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");\n'
         '    accelerator->setProperty("IOMatchCategory", "IOAccelerator");\n'
         '    accelerator->setProperty("model", "Qualcomm Adreno 750");\n'
         '    accelerator->setProperty("gpu-core-count", 6u, 32u);\n'
+        '    {\n'
+        '        static constexpr uint32_t kQualcommVendorId = 0x5143u;\n'
+        '        static constexpr uint32_t kAdreno750DeviceId = 0x43051401u;\n'
+        '        if (OSData *vid = OSData::withBytes(&kQualcommVendorId, sizeof(kQualcommVendorId))) {\n'
+        '            accelerator->setProperty("vendor-id", vid);\n'
+        '            vid->release();\n'
+        '        }\n'
+        '        if (OSData *did = OSData::withBytes(&kAdreno750DeviceId, sizeof(kAdreno750DeviceId))) {\n'
+        '            accelerator->setProperty("device-id", did);\n'
+        '            did->release();\n'
+        '        }\n'
+        '    }\n'
         '#else\n'
+        '    accelerator->setProperty("MetalPluginName", "Metal2Adreno");\n'
+        '    accelerator->setProperty("NativeSandboxGrantProcess", "*");\n'
         '    accelerator->setProperty("MetalPluginClassName", "M2ADevice");\n'
         '#endif\n'
     )
@@ -377,6 +415,8 @@ namespace Nt01Hwsched {''', 1)
         'void tb321fu_thermal_sample(void) __attribute__((weak_import));\n'
         'typedef size_t (*tb321fu_dcvs_perf_reporter_t)(char *, size_t);\n'
         'void tb321fu_register_perf_reporter(tb321fu_dcvs_perf_reporter_t) __attribute__((weak_import));\n'
+        'bool nt01_hwsched_irq_active(void);\n'
+        'void native_adreno_hwsched_status_update(uint32_t submitted, uint32_t retired, uint32_t fault_epoch, bool irq_retire, bool poisoned);\n'
         '}\n'
     )
     txt = dcvs_externs + txt
@@ -384,6 +424,15 @@ namespace Nt01Hwsched {''', 1)
     old_active_jobs = 'static volatile uint32_t gActiveJobs = 0;'
     new_active_jobs = (
         'static volatile uint32_t gActiveJobs = 0;\n'
+        'static volatile uint32_t gHwFaultEpoch = 0;\n'
+        'static inline void publishHwStatus() {\n'
+        '    native_adreno_hwsched_status_update(\n'
+        '        __atomic_load_n(&gLastSubmitted, __ATOMIC_ACQUIRE),\n'
+        '        __atomic_load_n(&gLastRetired, __ATOMIC_ACQUIRE),\n'
+        '        __atomic_load_n(&gHwFaultEpoch, __ATOMIC_ACQUIRE),\n'
+        '        nt01_hwsched_irq_active(),\n'
+        '        false);\n'
+        '}\n'
         'static volatile uint32_t gThermalDrain = 0;\n'
         'static volatile uint32_t gGpuSubmitSeq = 0;\n'
         'static volatile uint32_t gGpuIfpcReady = 0;\n'
@@ -1001,6 +1050,61 @@ namespace Nt01Hwsched {''', 1)
             '                ? ((uint64_t(loadGpuClock(g + 0x301)) << 32) | loadGpuClock(g + 0x300)) : prevCp0;',
             'heartbeat_cp0',
         ),
+        # 1g-stat) Update RO shared 'STAT' status page after submit, retire, fault, and IRQ init
+        (
+            '                    gCtxs[s].bad = true;\n'
+            '                    gCtxs[s].badTs = badTs;',
+            '                    gCtxs[s].bad = true;\n'
+            '                    gCtxs[s].badTs = badTs;\n'
+            '                    __atomic_add_fetch(&gHwFaultEpoch, 1u, __ATOMIC_RELEASE);\n'
+            '                    publishHwStatus();',
+            'status_ctx_bad',
+        ),
+        (
+            '            IOLog("NT01_HW_CTX_BAD slot=999 id=%u err=0x%x ts=%u\\n",\n'
+            '                  badCtxId, badErr, badTs);',
+            '            __atomic_add_fetch(&gHwFaultEpoch, 1u, __ATOMIC_RELEASE);\n'
+            '            publishHwStatus();\n'
+            '            IOLog("NT01_HW_CTX_BAD slot=999 id=%u err=0x%x ts=%u\\n",\n'
+            '                  badCtxId, badErr, badTs);',
+            'status_ctx_bad_999',
+        ),
+        (
+            '                if (badJob) ++gTotalErrs;\n'
+            '                else ++gTotalRetires;',
+            '                if (badJob) { ++gTotalErrs; __atomic_add_fetch(&gHwFaultEpoch, 1u, __ATOMIC_RELEASE); }\n'
+            '                else ++gTotalRetires;',
+            'status_retire_badjob',
+        ),
+        (
+            '        __atomic_store_n(&gLastRetired, prefix, __ATOMIC_RELEASE);\n'
+            '        if (native_adreno_hwsched_wake) native_adreno_hwsched_wake();',
+            '        __atomic_store_n(&gLastRetired, prefix, __ATOMIC_RELEASE);\n'
+            '        publishHwStatus();\n'
+            '        if (native_adreno_hwsched_wake) native_adreno_hwsched_wake();',
+            'status_retire_pub',
+        ),
+        (
+            '    *fence = gf;\n'
+            '    return kIOReturnSuccess;\n'
+            '}',
+            '    publishHwStatus();\n'
+            '    *fence = gf;\n'
+            '    return kIOReturnSuccess;\n'
+            '}',
+            'status_submit_pub',
+        ),
+        (
+            '    __atomic_store_n(&nt01_gpu_published, 1u, __ATOMIC_RELEASE);',
+            '    if (Nt01Hwsched::gHwLock) {\n'
+            '        Nt01Hwsched::HwLockGuard stGuard(Nt01Hwsched::gHwLock);\n'
+            '        Nt01Hwsched::publishHwStatus();\n'
+            '    } else {\n'
+            '        Nt01Hwsched::publishHwStatus();\n'
+            '    }\n'
+            '    __atomic_store_n(&nt01_gpu_published, 1u, __ATOMIC_RELEASE);',
+            'status_irq_init_pub',
+        ),
     ):
         if old_gx not in txt:
             raise SystemExit(f"Failed patching Nt01Hwsched.inc IFPC guard: {label}")
@@ -1413,7 +1517,7 @@ def build_staged_accelerator(cxx_rec: Path) -> list[Path]:
         raise SystemExit(f"Unexpected {base} imports: {sorted(extra)}")
 
     asm = WORK / "ioaccelerator-bindings.S"
-    sdk = Path(os.environ.get("UNIXNU_IOS_SDKROOT", str(WORKSPACE / "clt-ios-toolchain/iPhoneOS.sdk")))
+    sdk = Path("/Users/nothing/Y700刷机资料库/unixnu/clt-ios-toolchain/iPhoneOS.sdk")
     try:
         sdk = Path(subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip())
     except Exception:
@@ -1571,14 +1675,61 @@ def main() -> None:
         shutil.copy2(UNIXNU_CORE / "drivers/Adreno740" / name, src)
         objs.append(compile_from_record(cxx_rec, src, WORK / (src.stem + ".o"), adreno_flags, opt="-O2"))
 
-    # Adapt NativeAdrenoUserClient.cpp to qvanise's NativeAdrenoSubmit.h (standard ABI v2 without M4.8/M4.9 manifest/surfaceGen)
+    # Patch merged NativeAdrenoABI.h & NativeAdrenoUserClient.h to add 3872-byte NativeAdrenoAbiSubmitScoped (160 buffers)
+    abi_h = merged / "NativeAdrenoABI.h"
+    abi_txt = abi_h.read_text(encoding="utf-8")
+    abi_anchor = "struct NativeAdrenoAbiMetadata {"
+    abi_scoped = (
+        "enum {\n"
+        "    NativeAdrenoAbiScopedMaxBuffers = 160,\n"
+        "    NativeAdrenoSubmitScopedImports = 0x80000000u,\n"
+        "    NativeAdrenoSubmitScopedImportMask = 0x0000ffffu\n"
+        "};\n"
+        "struct NativeAdrenoAbiSubmitScoped {\n"
+        "    uint32_t buffer_count;\n"
+        "    uint32_t reserved;\n"
+        "    uint64_t queue;\n"
+        "    uint64_t wait_fence;\n"
+        "    uint64_t wait_timeout_ns;\n"
+        "    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiScopedMaxBuffers];\n"
+        "};\n"
+        "#if defined(__cplusplus)\n"
+        "static_assert(sizeof(NativeAdrenoAbiSubmitScoped) == 3872, \"ABI submit scoped layout\");\n"
+        "#endif\n"
+        + abi_anchor
+    )
+    if abi_anchor not in abi_txt:
+        raise SystemExit("Failed patching NativeAdrenoABI.h: NativeAdrenoAbiMetadata anchor not found")
+    abi_h.write_text(abi_txt.replace(abi_anchor, abi_scoped, 1), encoding="utf-8")
+
+    uch_h = merged / "NativeAdrenoUserClient.h"
+    uch_txt = uch_h.read_text(encoding="utf-8")
+    uch_req_anchor = "    NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */\n"
+    uch_req_new = (
+        uch_req_anchor
+        + "    NativeAdrenoAbiSubmitScoped submit_scoped_request_{}; /* 3872-byte scoped submit off kernel stack */\n"
+    )
+    uch_fn_anchor = "    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,\n        const NativeAdrenoRingClock *);\n"
+    uch_fn_new = (
+        uch_fn_anchor
+        + "    IOReturn submitScoped(const NativeAdrenoAbiSubmitScoped *,NativeAdrenoAbiSubmitReply *,\n"
+        + "        const NativeAdrenoRingClock *);\n"
+    )
+    if uch_req_anchor not in uch_txt or uch_fn_anchor not in uch_txt:
+        raise SystemExit("Failed patching NativeAdrenoUserClient.h: submit anchors not found")
+    uch_h.write_text(
+        uch_txt.replace(uch_req_anchor, uch_req_new, 1).replace(uch_fn_anchor, uch_fn_new, 1),
+        encoding="utf-8",
+    )
+
+    # Adapt NativeAdrenoUserClient.cpp to qvanise's NativeAdrenoSubmit.h + enable 'STAT' flag + 3872B submitScoped
     uc_src = merged / "NativeAdrenoUserClient.cpp"
     uc_txt = (UNIXNU_CORE / "drivers/Adreno740/NativeAdrenoUserClient.cpp").read_text(encoding="utf-8")
     uc_replacements = [
         (
             "        NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |\n"
             "        (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|\n",
-            "",
+            "        (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|\n",
         ),
         (
             "    NativeAdrenoWriteTarget target{};\n"
@@ -1606,6 +1757,81 @@ def main() -> None:
             "    submit_->nextRole(task_get_gpu_role(current_task()));\n"
             "    const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,\n"
             "        queue_base_+request->queue,&fence,clock);\n",
+        ),
+        (
+            "IOReturn NativeAdrenoUserClient::submitInner(",
+            "IOReturn NativeAdrenoUserClient::submitScoped(const NativeAdrenoAbiSubmitScoped *request,\n"
+            "    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)\n"
+            "{\n"
+            "    if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;\n"
+            "    if(!open_)return kIOReturnNotReady;\n"
+            "    if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers)\n"
+            "        return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,\n"
+            "            UINT32_MAX,0,0,request->buffer_count,0,0,request->reserved);\n"
+            "    if(request->reserved & ~(NativeAdrenoSubmitScopedImports|NativeAdrenoSubmitScopedImportMask))\n"
+            "        return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,\n"
+            "            UINT32_MAX,0,0,request->buffer_count,0,0,request->reserved);\n"
+            "    if(request->reserved & NativeAdrenoSubmitScopedImports) {\n"
+            "        const uint32_t import_count=request->reserved & NativeAdrenoSubmitScopedImportMask;\n"
+            "        if(request->buffer_count+import_count>NativeAdrenoAbiScopedMaxBuffers)\n"
+            "            return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,\n"
+            "                UINT32_MAX,0,0,request->buffer_count,import_count,0,request->reserved);\n"
+            "        for(uint32_t i=0;i<import_count;++i) {\n"
+            "            const NativeAdrenoAbiSubmitBuffer &imp=request->buffers[request->buffer_count+i];\n"
+            "            if(imp.iova!=0 || (imp.bytes!=1 && imp.bytes!=3))\n"
+            "                return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,\n"
+            "                    request->buffer_count+i,imp.handle,imp.iova,imp.bytes,0,0,request->reserved);\n"
+            "            Entry *entry=find(imp.handle);\n"
+            "            if(!entry || !entry->mapped_state)\n"
+            "                return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitHandle,\n"
+            "                    request->buffer_count+i,imp.handle,imp.iova,imp.bytes,\n"
+            "                    entry?entry->iova:0,entry?entry->memory.bytes():0,entry?1:0);\n"
+            "        }\n"
+            "    } else if(request->reserved) {\n"
+            "        return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,\n"
+            "            UINT32_MAX,0,0,request->buffer_count,0,0,request->reserved);\n"
+            "    }\n"
+            "    NativeAdrenoAbiSubmit &base=submit_request_;\n"
+            "    base.buffer_count=request->buffer_count;\n"
+            "    base.reserved=0;\n"
+            "    base.queue=request->queue;\n"
+            "    base.wait_fence=request->wait_fence;\n"
+            "    base.wait_timeout_ns=request->wait_timeout_ns;\n"
+            "    memcpy(base.buffers,request->buffers,size_t(request->buffer_count)*sizeof(NativeAdrenoAbiSubmitBuffer));\n"
+            "    return submitInner(&base,nullptr,reply,clock);\n"
+            "}\n"
+            "IOReturn NativeAdrenoUserClient::submitInner(",
+        ),
+        (
+            "    if(input_size!=expected_in || output_size!=expected_out) {\n"
+            "        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest)\n",
+            "    const bool submit_scoped=(method==NativeAdrenoMethodSubmit && input_size==sizeof(NativeAdrenoAbiSubmitScoped));\n"
+            "    if((!submit_scoped && input_size!=expected_in) || output_size!=expected_out) {\n"
+            "        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest)\n",
+        ),
+        (
+            "    case NativeAdrenoMethodSubmit: {\n"
+            "        NativeAdrenoAbiSubmit &request=submit_request_;\n"
+            "        memcpy(&request,input,sizeof(request));\n"
+            "        NativeAdrenoAbiSubmitReply reply{};\n"
+            "        status=submit(&request,&reply,clock);\n"
+            "        if(!status)memcpy(output,&reply,sizeof(reply));\n"
+            "        break;\n"
+            "    }\n",
+            "    case NativeAdrenoMethodSubmit: {\n"
+            "        NativeAdrenoAbiSubmitReply reply{};\n"
+            "        if(submit_scoped) {\n"
+            "            NativeAdrenoAbiSubmitScoped &request=submit_scoped_request_;\n"
+            "            memcpy(&request,input,sizeof(request));\n"
+            "            status=submitScoped(&request,&reply,clock);\n"
+            "        } else {\n"
+            "            NativeAdrenoAbiSubmit &request=submit_request_;\n"
+            "            memcpy(&request,input,sizeof(request));\n"
+            "            status=submit(&request,&reply,clock);\n"
+            "        }\n"
+            "        if(!status)memcpy(output,&reply,sizeof(reply));\n"
+            "        break;\n"
+            "    }\n",
         ),
     ]
     for old, new in uc_replacements:
@@ -1687,6 +1913,142 @@ extern "C" void tb321fu_vm_event(unsigned, uint64_t, uint64_t, unsigned, unsigne
             if old_close_hw not in source:
                 raise SystemExit('Unexpected NativeAdrenoPublish.cpp clientClose hwsched teardown')
             source = source.replace(old_close_hw, new_close_hw, 1)
+
+            # Wave 0.5 Phase B: include Tb321fuAdrenoStatusGl*.inc for RO 'STAT' status page,
+            # self-contained IOAccelSurface GL broker, variable-size Method 5, and honest vendor/device IDs.
+            dev_pkg = Path(os.environ.get("UNIXNU_DEVICE", str(Path(__file__).resolve().parents[1]))).resolve() / "package"
+            for inc_name in ("Tb321fuAdrenoStatusGl.inc", "Tb321fuAdrenoStatusGlImpl.inc"):
+                shutil.copy2(dev_pkg / inc_name, merged / inc_name)
+            pub_patches = [
+                (
+                    '#include <IOKit/IOUserClient.h>\n',
+                    '#include <IOKit/IOUserClient.h>\n#include <libkern/c++/OSData.h>\n',
+                    'osdata_inc',
+                ),
+                (
+                    'enum : UInt32 {NativeAdrenoMailboxType=0xC0DE,NativeAdrenoMailboxMagic=0x4d41494c /* \'MAIL\' */};\n',
+                    '#include "Tb321fuAdrenoStatusGl.inc"\n'
+                    'enum : UInt32 {NativeAdrenoMailboxType=0xC0DE,NativeAdrenoMailboxMagic=0x4d41494c /* \'MAIL\' */};\n',
+                    'status_gl_hdr',
+                ),
+                (
+                    '    bool handoffOnly_=false;\n',
+                    '    bool handoffOnly_=false;\n'
+                    '    bool glSurfaceOnly_=false;\n'
+                    '    bool glClosed_=false;\n'
+                    '    bool glBrokerUsed_=false;\n'
+                    '    task_t owningTask_=nullptr;\n'
+                    '    uint32_t surfaceSid_=0;\n'
+                    '    void releaseGlSurfaceState();\n'
+                    '    IOReturn handleGlSurfaceMethod(uint32_t selector,IOExternalMethodArguments *arguments);\n',
+                    'gl_client_fields',
+                ),
+                (
+                    '    void setHandoffOnly() {handoffOnly_=true;}\n',
+                    '    void setHandoffOnly() {handoffOnly_=true;}\n'
+                    '    void setGlSurfaceOnly(task_t task) {glSurfaceOnly_=true;owningTask_=task;if(task)task_reference(task);}\n',
+                    'gl_client_setter',
+                ),
+                (
+                    '            core->setStatsSlot(row);\n',
+                    '            core->setStatsSlot(row);\n'
+                    '            core->setRenderServer(server);\n',
+                    'set_render_server',
+                ),
+                (
+                    'IOReturn AGXDeviceUserClient::clientClose()\n{\n',
+                    'IOReturn AGXDeviceUserClient::clientClose()\n{\n'
+                    '    if(glSurfaceOnly_) {releaseGlSurfaceState();terminate();return kIOReturnSuccess;}\n',
+                    'gl_client_close',
+                ),
+                (
+                    'void AGXDeviceUserClient::free()\n{\n',
+                    'void AGXDeviceUserClient::free()\n{\n'
+                    '    if(glSurfaceOnly_)releaseGlSurfaceState();\n',
+                    'gl_client_free',
+                ),
+                (
+                    '    if(type==NativeAdrenoMailboxType) {\n',
+                    '    if(type==NativeAdrenoStatusPageType) {\n'
+                    '        if(!__atomic_load_n(&live_,__ATOMIC_ACQUIRE) || !gStatusPageEnabled || !gStatusPage)return kIOReturnNotReady;\n'
+                    '        gStatusPage->retain();*memory=gStatusPage;*options=kIOMapAnywhere|kIOMapReadOnly;\n'
+                    '        return kIOReturnSuccess;\n'
+                    '    }\n'
+                    '    if(type==NativeAdrenoMailboxType) {\n',
+                    'status_page_map',
+                ),
+                (
+                    'IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,\n'
+                    '    IOExternalMethodDispatch *,OSObject *target,void *reference)\n'
+                    '{\n',
+                    'IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,\n'
+                    '    IOExternalMethodDispatch *,OSObject *target,void *reference)\n'
+                    '{\n'
+                    '    if(glSurfaceOnly_)return handleGlSurfaceMethod(selector,arguments);\n',
+                    'gl_ext_method',
+                ),
+                (
+                    '        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},\n',
+                    '        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)},\n',
+                    'submit_var_size',
+                ),
+                (
+                    'extern "C" IOReturn native_adreno_new_user_client(',
+                    '#include "Tb321fuAdrenoStatusGlImpl.inc"\n'
+                    'extern "C" IOReturn native_adreno_new_user_client(',
+                    'status_gl_impl',
+                ),
+                (
+                    '        connection->setHandoffOnly();\n'
+                    '        *handler=connection;\n'
+                    '        return kIOReturnSuccess;\n'
+                    '    }\n',
+                    '        connection->setHandoffOnly();\n'
+                    '        *handler=connection;\n'
+                    '        return kIOReturnSuccess;\n'
+                    '    }\n'
+                    '    if(owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2)) {\n'
+                    '        if(macf || resolver!=uint32_t(kIOReturnSuccess)) {\n'
+                    '            connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);\n'
+                    '            native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;\n'
+                    '        }\n'
+                    '        connection->setGlSurfaceOnly(owningTask);\n'
+                    '        *handler=connection;\n'
+                    '        return kIOReturnSuccess;\n'
+                    '    }\n',
+                    'gl_open_types',
+                ),
+                (
+                    '    g.lock=IOLockAlloc();\n'
+                    '    NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;\n'
+                    '    if(!g.lock || !service || !service->init() || !service->attach(IOService::getPlatform())) {\n'
+                    '        if(service)service->release();\n'
+                    '        return kIOReturnNoMemory;\n'
+                    '    }\n',
+                    '    g.lock=IOLockAlloc();\n'
+                    '    gGlSurfaceLock=IOLockAlloc();\n'
+                    '    gStatusLock=IOSimpleLockAlloc();\n'
+                    '    NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;\n'
+                    '    if(!g.lock || !gGlSurfaceLock || !gStatusLock || !service || !service->init() || !service->attach(IOService::getPlatform())) {\n'
+                    '        if(service)service->release();\n'
+                    '        if(gStatusLock){IOSimpleLockFree(gStatusLock);gStatusLock=nullptr;}\n'
+                    '        if(gGlSurfaceLock){IOLockFree(gGlSurfaceLock);gGlSurfaceLock=nullptr;}\n'
+                    '        if(g.lock){IOLockFree(g.lock);g.lock=nullptr;}\n'
+                    '        return kIOReturnNoMemory;\n'
+                    '    }\n',
+                    'publish_locks',
+                ),
+                (
+                    '    g.service=service;g.published=true;\n',
+                    '    tb321fuInitStatusPageAndIds(service,info);\n'
+                    '    g.service=service;g.published=true;\n',
+                    'publish_stat_and_ids',
+                ),
+            ]
+            for old_p, new_p, lbl in pub_patches:
+                if old_p not in source:
+                    raise SystemExit(f'Unexpected NativeAdrenoPublish.cpp anchor: {lbl}')
+                source = source.replace(old_p, new_p, 1)
             if poster=='1':
                 def insert(anchor,body,before=True):
                     nonlocal source

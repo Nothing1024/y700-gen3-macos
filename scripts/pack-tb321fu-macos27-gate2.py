@@ -35,6 +35,7 @@ APPLE_TRUST = WORK / "apple-trust-26C5035r.bundle"
 VROOT_POLICIES = WORK / "tree/build/tb321fu-source-storage/root-policies.bin"
 DATA_SEED = DEVICE / ".cache/data-macos27-13g.dbr"
 M2A_BUNDLE = DEVICE / ".cache/m2a-macos27/out/GPUBundles/Metal2Adreno.bundle"
+NMV2_BUNDLE = DEVICE / ".cache/nm-macos27/out/GPUBundles/NativeAdrenoMetal.bundle"
 BOOTSHIM_DIR = DEVICE / ".cache/tb321fu-bootshim-stage/bootshim"
 ABSENT_BIN_DIR = DEVICE / ".cache/tb321fu-absent-stage/bin"
 DIAGD_STAGE = DEVICE / ".cache/tb321fu-diagd-stage"
@@ -48,14 +49,14 @@ UX_STAGE = DEVICE / ".cache/tb321fu-ux-stage"
 OUT_DIR = UNIXNU / "out_images"
 CLANG_BIN = UNIXNU / "toolchain-llvm23"
 
-UNIQUE_CHIP_ID = os.environ.get("UNIXNU_UNIQUE_CHIP_ID", "ee3f1d09")
+UNIQUE_CHIP_ID = "ee3f1d09"
 FD_BASE = 0xA7100000
 FD_SIZE = 0x300000
 EMBED_OFFSET = 0x301000  # PA 0xA8000000 + 0x301000 = 0xA8301000
 MAX_IMAGE_BYTES = 204480512
 
 sys.path.insert(0, str(CORE / "scripts"))
-sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(UNIXNU / "probes/stage2_xnu"))
 from unixnu import cli, payload, ramdisk  # noqa: E402
 from unixnu.config import Context  # noqa: E402
 from inject_gpu_adt import parse_adt, patch_adt_bytes  # noqa: E402
@@ -475,15 +476,26 @@ def main() -> None:
         default="",
         help="Explicit hex token for --dev-diagd (default: generate random 32-hex-char token saved to out_images/*_diagd.token)",
     )
+    ap.add_argument(
+        "--metal-backend",
+        choices=("nmv2", "m2a"),
+        default="nmv2",
+        help="Metal userspace backend to pack into this isolated pure-RAM image (default: nmv2)",
+    )
     args = ap.parse_args()
 
+    metal_exe = (
+        NMV2_BUNDLE / "Contents/MacOS/NativeAdrenoMetal"
+        if args.metal_backend == "nmv2"
+        else M2A_BUNDLE / "Contents/MacOS/Metal2Adreno"
+    )
     required = [
         FD_PATH,
         KERNEL_PATH,
         APPLE_TRUST,
         VROOT_POLICIES,
         DATA_SEED,
-        M2A_BUNDLE / "Contents/MacOS/Metal2Adreno",
+        metal_exe,
         BOOTSHIM_DIR / "apfs_boot_util",
         ABSENT_BIN_DIR / "unixnu-absentd",
         DIAGD_STAGE / "bin/tb321fu-diagd",
@@ -511,19 +523,34 @@ def main() -> None:
     entries.append(("etc/tb321fu-build-id", 0o644, (build_id + "\n").encode("utf-8")))
     if diagd_token:
         entries.append(("etc/tb321fu-diagd.token", 0o600, (diagd_token + "\n").encode("utf-8")))
-    add_dir_entries(entries, "GPUBundles/Metal2Adreno.bundle", M2A_BUNDLE)
-    entries.append(("GPUBundles/Metal2Adreno.publish", 0o644, b"1\n"))
-    stub_plist = plistlib.dumps(
-        {
-            "CFBundleIdentifier": "org.unixnu.NativeAdrenoMetal.stub",
-            "CFBundleName": "NativeAdrenoMetal",
-            "CFBundlePackageType": "BNDL",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-        },
-        fmt=plistlib.FMT_XML,
-    )
-    entries.append(("GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0o644, stub_plist))
+    if args.metal_backend == "nmv2":
+        add_dir_entries(entries, "GPUBundles/NativeAdrenoMetal.bundle", NMV2_BUNDLE)
+        entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
+        m2a_stub = plistlib.dumps(
+            {
+                "CFBundleIdentifier": "org.unixnu.Metal2Adreno.stub",
+                "CFBundleName": "Metal2Adreno",
+                "CFBundlePackageType": "BNDL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        entries.append(("GPUBundles/Metal2Adreno.bundle/Contents/Info.plist", 0o644, m2a_stub))
+    else:
+        add_dir_entries(entries, "GPUBundles/Metal2Adreno.bundle", M2A_BUNDLE)
+        entries.append(("GPUBundles/Metal2Adreno.publish", 0o644, b"1\n"))
+        stub_plist = plistlib.dumps(
+            {
+                "CFBundleIdentifier": "org.unixnu.NativeAdrenoMetal.stub",
+                "CFBundleName": "NativeAdrenoMetal",
+                "CFBundlePackageType": "BNDL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        entries.append(("GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0o644, stub_plist))
     add_dir_entries(entries, "bootshim", BOOTSHIM_DIR)
     add_dir_entries(entries, "bin", ABSENT_BIN_DIR)
     add_dir_entries(entries, "bin", DIAGD_STAGE / "bin")
@@ -578,12 +605,13 @@ def main() -> None:
 
     # 4. Build initdata and live variants
     diagd_args = ["tb321fu-diagd=1"] if args.dev_diagd else []
+    metal_args = [f"tb321fu-metal={args.metal_backend}"] if args.metal_backend != "nmv2" else []
     variants = {}
     if not args.live_only:
         init_img = OUT_DIR / f"tb321fu_macos27_{args.tag}_initdata.img"
         variants["initdata"] = build_variant(
             "initdata",
-            [f"autoreset={args.autoreset}", "data-reset=1", *diagd_args],
+            [f"autoreset={args.autoreset}", "data-reset=1", *diagd_args, *metal_args],
             addon_path,
             owner_trust,
             shim,
@@ -600,7 +628,7 @@ def main() -> None:
     live_img = OUT_DIR / f"tb321fu_macos27_{args.tag}_live.img"
     variants["live"] = build_variant(
         "live",
-        [f"autoreset={args.autoreset}", *diagd_args],
+        [f"autoreset={args.autoreset}", *diagd_args, *metal_args],
         addon_path,
         owner_trust,
         shim,
@@ -618,6 +646,7 @@ def main() -> None:
         "tag": args.tag,
         "build_id": build_id,
         "dev_diagd": bool(args.dev_diagd),
+        "metal_backend": args.metal_backend,
         "kernel_sha256": sha_file(KERNEL_PATH),
         "vroot_policies_sha256": sha_file(VROOT_POLICIES),
         "data_seed_sha256": sha_file(DATA_SEED),
