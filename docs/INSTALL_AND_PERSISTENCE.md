@@ -4,7 +4,7 @@
 本指南专为 **联想拯救者 Y700 第三代（2025 / `TB321FU` / `kirby`，SM8650P / Adreno 750v2 / UFS 4.0）** 编写，完整覆盖：
 - 本机硬件分区特性与红线边界（**切勿照搬 OPPO GBL/SuperFb 或 OnePlus 清盘脚本**）；
 - 刷前全量只读备份与 9008 救砖底线核验；
-- **纯内存零写盘引导（已 100% 真机验稳）**、**GKI Boot v4 `recovery_<slot>` 实机验证结论** 与 **后续 `boot_<slot>` 脱线双系统路线**；
+- **纯内存零写盘引导（`fastboot boot`）** 与 **已真机验通的单分区 `boot_<slot>` 脱线免电脑双系统（3 秒可视化菜单 + AVB 1.0 签名，保留原厂 `recovery_<slot>` 与关机充电）**；
 - **无损系统升级（`--preserve-data`）** 与 **实机已验证的存储扩容（C2：`sda17` 32 GiB → 150 GiB / 130 GiB APFS Data，含 F2FS 缩容防坑红线）**；
 - 10 秒回滚与 9008 应急恢复流程。
 
@@ -85,7 +85,7 @@ fastboot -s "$SERIAL" getvar partition-size:recovery_b 2>&1 # 应为 0x6400000 (
 |---|---|---|:-:|---|---|
 | **方案 0：纯内存零写盘引导（当前推荐）** | 无（`boot`/`recovery` 0 字节写盘） | 0 影响 | 需电脑 `fastboot boot`（约 11–18s 进桌面） | 无需回滚（重启即回原厂 Android） | **100% 真机验稳，日常首选** |
 | **直刷 `recovery_<slot>`（已实机证伪）** | 活动槽 `recovery_<slot>` | 触发 `slot-unbootable=yes` 回弹 Fastboot | **不可行**（GKI Boot v4 `recovery` 为纯 ramdisk） | 10 秒刷回原厂 `recovery_<slot>.img` + `set_active <slot>` | **严禁使用**（见下方实机结论） |
-| **方案 1：GKI v4 `boot_<slot>` 切换器（规划中）** | 活动槽 `boot_<slot>`（2 KiB ARM64 双路桩）+ payload | 需修改 `boot_<slot>`（正常启动透传原厂内核） | **支持**（`reboot recovery` / 电源+音量上） | 10 秒刷回原厂 `boot_<slot>.img` | **独立人工门禁项**（需先纯内存验通后再授权） |
+| **方案 1：单分区 `boot_<slot>` 真·脱线双系统（已真机验通，推荐）** | 仅活动槽 `boot_<slot>`（`96 MiB` AVB 1.0 镜像） | 原厂 `recovery_<slot>` / Magisk `init_boot_<slot>` / 关机充电 0 改动 | **完全脱线支持**（3 秒可视化菜单：音量键切系统、电源键秒进） | **10 秒**刷回原厂 `boot_<slot>.img` | **日常免电脑双系统首选（已实机冷启验通）** |
 | **方案 2：`sda17` 存储扩容（C2 门禁）** | 缩容 `sda16` F2FS + 重写 LUN0 GPT | Android 缩至 `306.818 GiB`（需提前全量备份个人数据） | 独立于引导方案，可自由组合 | 高风险人工门禁（见下方 F2FS 红线） | **已真机验通**（`150 GiB sda17` / `130 GiB` APFS Data） |
 
 ---
@@ -126,16 +126,54 @@ fastboot -s "$SERIAL" reboot         # 首次会进入原厂 Recovery 消费残�
 
 ---
 
-### 方案 1（规划中 / 独立门禁）：GKI Boot v4 真·脱线免电脑双系统
+### 方案 1（已 100% 真机冷启验通）：单分区 `boot_<slot>` 真·脱线免电脑双系统
 
-由于 TB321FU ABL 仅从 `boot_<slot>` 加载内核，实现真正的免电脑脱线双系统必须采用 **GKI Boot v4 双路链式引导（Pre-Kernel Switcher）** 架构：
+由于 TB321FU ABL 仅从 `boot_<slot>` 加载内核且 `vbmeta_<slot>` 对 `boot` 使用链式 AVB 描述符，本仓库实现了**单分区自包含 `boot_<slot>` 脱线双系统引导器**（[`tools/tb321fu-dualboot/`](../tools/tb321fu-dualboot/) + [`scripts/pack-tb321fu-dualboot.py`](../scripts/pack-tb321fu-dualboot.py)）：
 
-1. 在 `boot_<slot>`（`96 MiB`）头部放置约 `2 KiB` 的 ARM64 pre-kernel 切换桩；
-2. 正常开机路径（`force_normal_boot=1` / 非 Recovery 标志）：切换桩 `<0.1 ms` 透明跳转到原厂 Android 内核，原厂 Android、Magisk 与所有分区行为零变化；
-3. Recovery 启动路径（Android 下 `su -c 'reboot recovery'` 或关机按 电源+音量上）：切换桩检测到 Recovery 引导标志后，直接跳转到 macOS BootShim 入口（macOS `68.56 MiB` 载荷可打包为 `recovery_<slot>` 的 ramdisk 载荷，或与 gzip 压缩后的原厂内核 `~16 MiB` 同置于 `boot_<slot>` `84.5 MiB < 96 MiB` 内）。
+| 组成 | 体积 | 说明 |
+|---|---:|---|
+| 裸机 ARM64 双系统切换桩 | `16.2 KiB`（占 `64 KiB` 槽） | 零重定位、零 `.got`、零 SIMD、`MMU-off` 严格对齐安全；直写 `0xD5100000` 持续闪屏显存渲染 3 秒菜单，读取 TB321FU SPMI 硬件按键（音量上/下切换、电源键立即确认） |
+| 发行版无 `diagd` macOS 27.3 载荷 | `68.56 MiB` | 原样内嵌 `BootShim + UEFI FD + UNXNFAT1`（`17321` 调试端口关闭） |
+| LZ4-HC 压缩原厂 Android 16 内核 | `15.82 MiB` | 解压为 `33.72 MiB` 比特级原厂内核并校验全量 IEEE CRC32，再通过 30 指令 PIC 跳板精准回位启动 |
+| AOSP AVB 1.0 哈希脚标（`AVB0` + `AVBf`） | `2.44 KiB`（补齐至 `96.00 MiB`） | `SHA256_RSA4096` 签名、继承原厂 `rollback_index` 与 `PROP` 描述符，彻底避免 `libavb` `ERROR_INVALID_METADATA`（`Load Error`） |
 
-> [!IMPORTANT]
-> 该方案涉及改写活动槽 `boot_<slot>`，属于**独立人工确认门禁项**，当前尚未默认启用。实施前必须先在 `fastboot boot` 纯内存模式下完整验通 Android / macOS 双路分支，并确认已保存经 SHA-256 校验的原厂 `boot_<slot>.img` 备份。
+**原生模式无损保留**：
+- **原厂 Recovery / RescueParty 100% 保留**：检测到 Recovery 启动（`initrd >= 18 MiB` 或 `androidboot.mode=recovery`）时自动跳过菜单、零延迟直进原厂内核 + 原厂 `recovery_<slot>`；
+- **关机充电 100% 保留**：检测到 `#BOOTCONFIG\n` 中 `androidboot.mode=charger` 时自动跳过菜单直进原厂充电模式；
+- **Fastboot 救砖底线 100% 保留**：关机按 **电源 + 音量下** 在 `boot_<slot>` 运行前即进入 Fastboot。
+
+#### 打包、纯内存双路验稳、刷入与锁定 `slot-successful`（标准 4 步）
+
+```bash
+# 第 1 步：打包 AVB 1.0 签名的 96.00 MiB 发行版双系统 boot_b 镜像（默认 3 秒自动进 macOS，音量键切 Android）
+env -u SDKROOT python3 scripts/pack-tb321fu-dualboot.py \
+  --stock-boot "$BACKUP_DIR/boot_b.img" \
+  --macos-live ../out_images/tb321fu_macos27_wave5_150g_live.img \
+  --output ../out_images/tb321fu_dualboot_wave5_150g_release.img \
+  --default-os macos \
+  --timeout-ms 3000
+
+# 第 2 步：首次动盘前，务必先用纯内存 fastboot boot 分别验通 Android 与 macOS 两条路（0 字节写盘）
+fastboot -s "$SERIAL" boot ../out_images/tb321fu_dualboot_wave5_150g_release.img
+
+# 第 3 步：双路验证无误后，仅刷写活动槽 boot_b（切勿刷入含 diagd 的开发版！）
+fastboot -s "$SERIAL" flash boot_b ../out_images/tb321fu_dualboot_wave5_150g_release.img
+
+# 第 4 步（🔴 极其关键）：刷完 boot_b 后必须先启动一次 Android！
+# fastboot flash boot_b 会把 slot-successful:b 重置为 no；先在菜单按音量键进一次 Android 桌面，
+# 让系统自动写入 slot-successful:b=yes（可用 fastboot getvar slot-successful:b 确认），
+# 此后即可无限次默认直进 macOS，彻底杜绝连续启 macOS 7 次触发 slot-unbootable=yes！
+fastboot -s "$SERIAL" reboot
+```
+
+#### 10 秒 100% 无损回滚原厂单系统
+
+```bash
+# 长按电源键 + 音量下键进入 Bootloader Fastboot
+fastboot -s "$SERIAL" flash boot_b "$BACKUP_DIR/boot_b.img"
+fastboot -s "$SERIAL" set_active b   # 保持在当前活动槽，确保 slot-unbootable:b=no
+fastboot -s "$SERIAL" reboot
+```
 
 ---
 
