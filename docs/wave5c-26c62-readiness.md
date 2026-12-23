@@ -27,7 +27,7 @@ Before building `26C62`, regenerate and verify every build-pinned fixture agains
 |---|---|---|
 | `KERNELCACHE_SHA` | `scripts/build-tb321fu-macos27.py` | Update to `26C62` decompressed kernelcache SHA-256 |
 | ABI JSON fixtures | `scripts/{legacy-display,software-aes,hid-device,ethernet,usb-xdci,usb-xhci}-26C5035r.json` | Regenerate `*-26C62.json` via UniXNU ABI extractor; verify slot counts & PAC diversities |
-| `os_overrides` | `board.toml` `[os_overrides."macos-27.3-26C5035r"]` | Add `[os_overrides."macos-27.3-26C62"]` preserving `owned_memory_size = "0x31F000000"`, flat-panel ADT overrides (`remove` + `adt.root.string`), and `max_image_bytes = 204480512` |
+| `os_overrides` | `board.toml` `[os_overrides."macos-27.3-26C5035r"]` | Add `[os_overrides."macos-27.3-26C62"]` preserving `owned_memory_size = "0x300000000"` (verified 12.00 GiB high-DRAM window), flat-panel ADT overrides (`remove` + `adt.root.string`), and `max_image_bytes = 204480512` |
 | `text_fixups` (3 entries) | `board.toml` `text_fixups` (`dyld_shared_cache_arm64e.03` WindowServer BGRA, QuartzCore `clone_update`, `appstoreagent` `MacLaunchServicesCatalog`) | **Disassemble and verify all 3 target instruction bytes + file offsets on `26C62`** before enabling; remove any patch that upstream Apple no longer needs |
 | `NativeMetal` plugin | `NativeMetal` Metal plugin + TrustCache | Rebuild against `26C62` `MacOSX.sdk` and verify `NGPUADD2` TrustCache CDHashes |
 | `driver_obj_audit.py` | `scripts/driver_obj_audit.py` | Must pass with `errors=0` across all compiled board objects |

@@ -216,10 +216,13 @@ text_fixups = [
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"
-# Wave 3 RAM expansion: 12.48 GiB contiguous high-DRAM window (0x8c0000000..0xbdf000000 = 0x31F000000,
-# +496 MiB over baseline 12.0 GiB), strictly below 0xbe0000000 (< 0xbeb260000 Android reserved) and
-# leaving all <4 GiB low-bank TZ/PIL/ramoops/splash carveouts completely untouched.
-owned_memory_size = "0x31F000000"
+# 12.00 GiB contiguous high-DRAM bootstrap window (0x8c007c000..0xbc007c000 = 0x300000000):
+# verified on live hardware (18.3s boot, 12884901888 bytes usable, ~2.8 GiB dynamic kmem headroom
+# with vm_compression_limit=786432 and 4 KiB BOOTSTRAP_TABLE_SIZE=34 pages). Fits strictly inside
+# UEFI's single contiguous EfiConventionalMemory run below top-down DXE/payload allocations
+# (empirically 0x31F000000 fails AllocateWindow and 14 GiB dynamic span exceeds 4K bootstrap pages),
+# leaving all <4 GiB low-bank TZ/PIL/ramoops/splash carveouts untouched.
+owned_memory_size = "0x300000000"
 root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 loader_inputs = true
 
