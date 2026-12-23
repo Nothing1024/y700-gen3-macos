@@ -91,6 +91,8 @@ Stats trace;
 PadHciStream nativeTxStream{}, nativeRxStream{};
 PadHciCommands nativeCommands{}, closedCommands{};
 sm8750bt::ErhaiBtHciShim vscShim{};
+Tb321fuBtTxGuard txGuard{};
+Tb321fuBtFwRetry fwRetry{};
 uint32_t btStdErrors = 0;
 uint32_t closedGeneration;
 #define SET(k, v) __atomic_store_n(&trace.k, (v), __ATOMIC_RELAXED)
@@ -481,6 +483,8 @@ void publishService() {
     r->setProperty("transport-speed", &speed, sizeof(speed));
     r->setProperty("local-mac-address", address, 6);
     if (auto *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane)) {
+        node->setProperty("transport-encoding", &serialEncoding, sizeof(serialEncoding));
+        node->setProperty("transport-speed", &speed, sizeof(speed));
         node->setProperty("local-mac-address", address, 6);
         node->release();
     }
@@ -494,6 +498,90 @@ void publishService() {
 }
 
 int powerRequest(void *, bool on) { __atomic_store_n(&request, on ? 1u : 2u, __ATOMIC_RELEASE); wake(nullptr); return 0; }
+
+static inline uint32_t btNowMs32() {
+    uint32_t ms = static_cast<uint32_t>(nowNs(nullptr) / 1000000ULL);
+    return ms ? ms : 1u;
+}
+
+__attribute__((noinline))
+void btFlushShimRx() {
+    (void)vscShim.drainHeldRx(deliverControllerRx);
+    if (vscShim.rxFramer.pos == 0 && vscShim.rxAvailable()) {
+        (void)vscShim.drainRx(deliverShimRx);
+    }
+}
+
+__attribute__((noinline))
+int btBootWithRetry(uint32_t curMs, uint32_t &lastTxBytes) {
+    const bool isRecovery = txGuard.recover_pending;
+    if (isRecovery) tb321fu_bt_txguard_begin_recovery(&txGuard, curMs);
+    fwRetry.attempts = 0u;
+    qbt_info info{};
+    qbt_stats st{};
+    int e = 0;
+    for (;;) {
+        e = (configured || addedVotes) ? stopUart() : 0;
+        if (!e) e = prepare();
+        if (!e) e = qbt_boot(controller, 3000000, address);
+        qbt_get_info(controller, &info);
+        SET(state, info.state); SET(product, info.product);
+        SET(soc, info.soc); SET(rom, info.rom); SET(patch, info.patch); SET(error, e);
+        if (receiver) SET(lines, readLines());
+        qbt_get_stats(controller, &st);
+        SET(segments, st.tlv_sent); SET(acks, st.tlv_acks);
+        if (!e) break;
+        printf("[TB321FU-BT] boot attempt %u/%u failed: err=%d stage=%u soc=%x rom=%x\n",
+               fwRetry.attempts + 1u, fwRetry.max_attempts, e, GET(stage), info.soc, info.rom);
+        stopUart();
+        if (!tb321fu_bt_fw_retry_on_fail(&fwRetry)) break;
+        IOSleep(150);
+    }
+    if (isRecovery) tb321fu_bt_txguard_end_recovery(&txGuard, e == 0);
+    if (!e) {
+        IOLockLock(modemLock);
+        modemOnline = true;
+        IOLockUnlock(modemLock);
+        ready = true;
+        lastTxBytes = GET(tx);
+        // On auto-recovery boot, preserve consec_recoveries until runtime host TX advances
+        // so MAX_AUTO=5 prevents infinite recovery loops on persistent runtime TX failures.
+        if (!isRecovery) tb321fu_bt_txguard_on_ok(&txGuard);
+        publishService();
+        SET(stage, 6);
+        printf("[TB321FU-BT] ready: soc=%x rom=%x patch=%x baud=%u segs=%u/%u tries=%u bdaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               info.soc, info.rom, info.patch, GET(baud), st.tlv_sent, st.tlv_acks,
+               fwRetry.attempts + 1u,
+               address[0], address[1], address[2], address[3], address[4], address[5]);
+    }
+    return e;
+}
+
+__attribute__((noinline))
+void btPumpHostTx(uint32_t curMs, bool &txMore, bool &txFailed) {
+    for (unsigned frames = 0; frames < 128; ++frames) {
+        btFlushShimRx();
+        const int act = vscShim.pullFrame(qbt_transport_tx_take, curMs);
+        if (act == 2) { btFlushShimRx(); if (frames == 127) txMore = true; continue; }
+        if (act == 1) {
+            if (qbt_transmit_capacity(controller) < vscShim.txHave) { txMore = true; break; }
+            int err = qbt_transmit(controller, vscShim.txBuf, vscShim.txHave);
+            if (err) {
+                txFailed = true;
+                if (tb321fu_bt_txguard_on_fail(&txGuard, curMs)) {
+                    qbt_fail(controller, err);
+                }
+                break;
+            }
+            padHciCount(nativeTxStream, nativeCommands, vscShim.txBuf, vscShim.txHave);
+            vscShim.consumeForwarded();
+            if (frames == 127) txMore = true;
+            continue;
+        }
+        break;
+    }
+    btFlushShimRx();
+}
 
 void worker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb321fu-bluetooth");
@@ -510,34 +598,17 @@ void worker(void *, wait_result_t) {
 
     bool active = false;
     size_t emptyTxCapacity = 0;
+    uint32_t txStallStartMs = 0, lastTxBytes = 0;
+    tb321fu_bt_txguard_init(&txGuard);
+    tb321fu_bt_fw_retry_init(&fwRetry, 3u);
     __atomic_store_n(&request, 1, __ATOMIC_RELEASE);
     for (;;) {
+        const uint32_t curMs = btNowMs32();
         unsigned action = __atomic_exchange_n(&request, 0, __ATOMIC_ACQ_REL);
         if (action == 1) {
             if (!ready) {
-                e = (configured || addedVotes) ? stopUart() : 0;
-                if (!e) e = prepare();
-                if (!e) e = qbt_boot(controller, 3000000, address);
-                qbt_info info{}; qbt_get_info(controller, &info);
-                SET(state, info.state); SET(product, info.product);
-                SET(soc, info.soc); SET(rom, info.rom); SET(patch, info.patch); SET(error, e);
-                if (receiver) SET(lines, readLines());
-                qbt_stats st{}; qbt_get_stats(controller, &st);
-                SET(segments, st.tlv_sent); SET(acks, st.tlv_acks);
-                if (e) {
-                    printf("[TB321FU-BT] boot failed: err=%d stage=%u soc=%x rom=%x\n", e, GET(stage), info.soc, info.rom);
-                    stopUart();
-                } else {
-                    IOLockLock(modemLock);
-                    modemOnline = true;
-                    IOLockUnlock(modemLock);
-                    ready = true;
-                    publishService();
-                    SET(stage, 6);
-                    printf("[TB321FU-BT] ready: soc=%x rom=%x patch=%x baud=%u segs=%u/%u bdaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                           info.soc, info.rom, info.patch, GET(baud), st.tlv_sent, st.tlv_acks,
-                           address[0], address[1], address[2], address[3], address[4], address[5]);
-                }
+                e = btBootWithRetry(curMs, lastTxBytes);
+                if (!e) txStallStartMs = 0;
             }
             qbt_info current{};
             qbt_get_info(controller, &current);
@@ -558,58 +629,98 @@ void worker(void *, wait_result_t) {
                 if (attached) {
                     nativeTxStream = {}; nativeRxStream = {}; nativeCommands = {};
                     vscShim.resetSession();
+                    txStallStartMs = 0;
+                    lastTxBytes = GET(tx);
+                    if (tb321fu_bt_txguard_on_fresh_client(&txGuard, ready, curMs)) {
+                        printf("[TB321FU-BT] fresh client attach after TX fault -> scheduling recovery\n");
+                        qbt_shutdown(controller);
+                        stopUart();
+                        vscShim.resetController();
+                        ready = false; active = false;
+                        qbt_transport_power_result(false, EIO, nullptr, 0);
+                        __atomic_store_n(&request, 1u, __ATOMIC_RELEASE);
+                        deadline = 0;
+                        continue;
+                    }
                 } else {
                     vscShim.resetSession();
                     closeNativeStats();
+                    txStallStartMs = 0;
                 }
                 qbt_set_service(controller, attached);
                 if (attached) emptyTxCapacity = qbt_transmit_capacity(controller);
                 active = attached;
             }
-            auto flushShimRx = [&]() {
-                (void)vscShim.drainHeldRx(deliverControllerRx);
-                if (vscShim.rxFramer.pos == 0 && vscShim.rxAvailable()) {
-                    (void)vscShim.drainRx(deliverShimRx);
-                }
-            };
-            flushShimRx();
+            btFlushShimRx();
             pump(nullptr);
-            flushShimRx();
+            if (active) vscShim.tickLeSec(curMs);
+            btFlushShimRx();
             bool txMore = false;
-            if (active) {
-                for (unsigned frames = 0; frames < 128; ++frames) {
-                    flushShimRx();
-                    const int act = vscShim.pullFrame(qbt_transport_tx_take);
-                    if (act == 2) { flushShimRx(); if (frames == 127) txMore = true; continue; }
-                    if (act == 1) {
-                        if (qbt_transmit_capacity(controller) < vscShim.txHave) { txMore = true; break; }
-                        int err = qbt_transmit(controller, vscShim.txBuf, vscShim.txHave);
-                        if (err) { qbt_fail(controller, err); break; }
-                        padHciCount(nativeTxStream, nativeCommands, vscShim.txBuf, vscShim.txHave);
-                        vscShim.consumeForwarded();
-                        if (frames == 127) txMore = true;
-                        continue;
-                    }
-                    break;
-                }
-                flushShimRx();
+            bool txFailed = false;
+            if (active && !tb321fu_bt_txguard_should_skip_tx(&txGuard)) {
+                btPumpHostTx(curMs, txMore, txFailed);
             }
             qbt_step(controller);
+            const uint32_t curTxBytes = GET(tx);
+            const bool txQueued = txMore || qbt_transport_tx_pending() || vscShim.txPending() ||
+                                  (emptyTxCapacity != 0 && qbt_transmit_capacity(controller) < emptyTxCapacity) ||
+                                  !idleTx(nullptr);
+            if (curTxBytes != lastTxBytes) {
+                lastTxBytes = curTxBytes;
+                txStallStartMs = 0;
+                if (!txFailed) tb321fu_bt_txguard_on_ok(&txGuard);
+            } else if (active && txQueued) {
+                if (!txStallStartMs) txStallStartMs = curMs;
+                else if (static_cast<uint32_t>(curMs - txStallStartMs) >= TB321FU_BT_TXGUARD_STALL_MS) {
+                    printf("[TB321FU-BT] TX stall detected (%u ms without progress) -> tripping TxGuard\n",
+                           static_cast<unsigned>(curMs - txStallStartMs));
+                    txStallStartMs = 0;
+                    (void)tb321fu_bt_txguard_trip_immediate(&txGuard, curMs);
+                    qbt_fail(controller, -ETIMEDOUT);
+                }
+            } else {
+                txStallStartMs = 0;
+            }
             qbt_info info{};
             qbt_get_info(controller, &info);
-            if (info.state == 3) {
+            if (info.state == 3 || txGuard.wedged) {
+                if (!txGuard.wedged) (void)tb321fu_bt_txguard_trip_immediate(&txGuard, curMs);
+                bool cleanHwErrDelivered = false;
+                if (active && tb321fu_bt_txguard_take_hw_err(&txGuard)) {
+                    static const uint8_t kHwErr[4] = { 0x04u, 0x10u, 0x01u, 0x01u };
+                    (void)vscShim.enqueueRx(kHwErr, sizeof(kHwErr));
+                    btFlushShimRx();
+                    cleanHwErrDelivered = (vscShim.rxFramer.pos == 0 && vscShim.rxAvailable() == 0);
+                }
                 e = info.error < 0 ? info.error : -EIO;
                 SET(state, info.state); SET(error, e); SET(stage, 1);
                 qbt_shutdown(controller);
                 stopUart();
                 vscShim.resetController();
                 ready = false; active = false;
-                qbt_transport_power_result(false, -e, nullptr, 0);
+                if (!txGuard.recover_pending || !cleanHwErrDelivered) {
+                    qbt_transport_power_result(false, -e, nullptr, 0);
+                }
+                if (txGuard.recover_pending) {
+                    printf("[TB321FU-BT] TxGuard auto-recovery #%u scheduled (err=%d)\n",
+                           txGuard.consec_recoveries + 1u, e);
+                    IOSleep(200);
+                    __atomic_store_n(&request, 1u, __ATOMIC_RELEASE);
+                    deadline = 0;
+                }
             } else {
                 deadline = qbt_deadline(controller);
                 if (active && (txMore || vscShim.hasReadyWork() || vscShim.hasDrainableRx())) {
                     const uint64_t soon = nowNs(nullptr) + 1000000ULL;
                     if (deadline > soon) deadline = soon;
+                }
+                if (active && vscShim.leSecWaiting()) {
+                    const uint64_t leSoon = nowNs(nullptr) + 200000000ULL;
+                    if (deadline > leSoon) deadline = leSoon;
+                }
+                if (active && txStallStartMs != 0) {
+                    const uint64_t stallChk = nowNs(nullptr) + 500000000ULL;
+                    if (deadline > stallChk) deadline = stallChk;
                 }
                 if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
                     if (!vscShim.txPending() &&
@@ -662,7 +773,7 @@ extern "C" void tb321fu_bluetooth_start(void) {
 extern "C" unsigned tb321fu_bluetooth_report(char *out, size_t room) {
     if (!GET(stage)) return 0;
     int n = snprintf(out, room,
-        "TB321FU bluetooth: stage=%u err=%d fw=%x baud=%u div=%u lines=%x tx=%u rx=%u irq=%u state=%u soc=%x rom=%x patch=%x segs=%u/%u cmd=%u rep=%u adv=%u opens=%u vsc=%llu scan=%llu le_pb=%llu le_syn=%llu std_err=%u ibs_slp=%u ibs_wk=%u\n",
+        "TB321FU bluetooth: stage=%u err=%d fw=%x baud=%u div=%u lines=%x tx=%u rx=%u irq=%u state=%u soc=%x rom=%x patch=%x segs=%u/%u cmd=%u rep=%u adv=%u opens=%u vsc=%llu scan=%llu le_pb=%llu le_syn=%llu std_err=%u ibs_slp=%u ibs_wk=%u txg=(%u/%u) lesec=(%u/%u) sco_enh=%llu fw_ret=%u\n",
         GET(stage), GET(error), GET(fw), GET(baud), GET(div), GET(lines), GET(tx), GET(rx), GET(irqs),
         GET(state), GET(soc), GET(rom), GET(patch), GET(segments), GET(acks),
         GET(discovery), GET(replies), GET(reports), qbt_transport_activity[2],
@@ -670,6 +781,12 @@ extern "C" unsigned tb321fu_bluetooth_report(char *out, size_t room) {
         static_cast<unsigned long long>(vscShim.scanTranslated),
         static_cast<unsigned long long>(vscShim.leAclPbFixed),
         static_cast<unsigned long long>(vscShim.leReadySynth),
-        btStdErrors, GET(txClockSleeps), GET(txClockWakes));
+        __atomic_load_n(&btStdErrors, __ATOMIC_RELAXED), GET(txClockSleeps), GET(txClockWakes),
+        __atomic_load_n(&txGuard.trips, __ATOMIC_RELAXED),
+        __atomic_load_n(&txGuard.recoveries, __ATOMIC_RELAXED),
+        __atomic_load_n(&vscShim.leSec.injected, __ATOMIC_RELAXED),
+        __atomic_load_n(&vscShim.leSec.dropped_late, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&vscShim.scoTranslated, __ATOMIC_RELAXED)),
+        __atomic_load_n(&fwRetry.total_retries, __ATOMIC_RELAXED));
     return (n > 0 && static_cast<size_t>(n) < room) ? static_cast<unsigned>(n) : 0;
 }

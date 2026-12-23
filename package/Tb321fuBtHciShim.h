@@ -29,6 +29,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "Tb321fuBtProto.h"
 
 namespace sm8750bt {
 
@@ -52,7 +53,7 @@ struct ErhaiBtHciShim {
   size_t rxLen = 0;
 
   struct RxFramer {
-    uint8_t hdr[7] = {};
+    uint8_t hdr[12] = {};
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
@@ -62,6 +63,27 @@ struct ErhaiBtHciShim {
     bool watchLeMeta = false;
     bool stopAfterFrame = false;
   } rxFramer;
+
+  Tb321fuBtLeSec leSec = []() {
+    Tb321fuBtLeSec s{};
+    tb321fu_bt_lesec_init(&s);
+    return s;
+  }();
+  bool scoWbsHint = false;
+  bool scoEnhPending = false;
+  uint64_t scoTranslated = 0;
+  uint8_t lateHold[12] = {};
+  size_t lateHoldLen = 0;
+  uint8_t lateFlush[12] = {};
+  size_t lateFlushPos = 0;
+  size_t lateFlushLen = 0;
+  size_t lateDropRem = 0;
+  bool lateCheckedThisFrame = false;
+  uint8_t scoCsHold[7] = {};
+  size_t scoCsHoldLen = 0;
+  uint8_t scoCsFlush[7] = {};
+  size_t scoCsFlushPos = 0;
+  size_t scoCsFlushLen = 0;
 
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
@@ -141,6 +163,20 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    for (size_t i = lateFlushPos; i < lateFlushLen; ++i) (void)filterRxByte(rxFramer, lateFlush[i]);
+    for (size_t i = 0; i < lateHoldLen; ++i) (void)filterRxByte(rxFramer, lateHold[i]);
+    for (size_t i = scoCsFlushPos; i < scoCsFlushLen; ++i) (void)filterRxByte(rxFramer, scoCsFlush[i]);
+    for (size_t i = 0; i < scoCsHoldLen; ++i) (void)filterRxByte(rxFramer, scoCsHold[i]);
+    lateHoldLen = 0;
+    lateFlushPos = 0;
+    lateFlushLen = 0;
+    lateCheckedThisFrame = false;
+    // Preserve lateDropRem across client sessions (like rxFramer) so unread dropped-ACL
+    // payload bytes on the continuous UART stream never get misparsed as H4 indicators.
+    scoCsHoldLen = 0;
+    scoCsFlushPos = 0;
+    scoCsFlushLen = 0;
+    scoEnhPending = false;
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -188,6 +224,17 @@ struct ErhaiBtHciShim {
     advRandFlushPos = 0;
     advRandFlushLen = 0;
     leHandleCount = 0;
+    tb321fu_bt_lesec_clear_links(&leSec);
+    scoWbsHint = false;
+    scoEnhPending = false;
+    lateHoldLen = 0;
+    lateFlushPos = 0;
+    lateFlushLen = 0;
+    lateDropRem = 0;
+    lateCheckedThisFrame = false;
+    scoCsHoldLen = 0;
+    scoCsFlushPos = 0;
+    scoCsFlushLen = 0;
     scanTrans = ScanTrans::Idle;
     transStallTicks = 0;
     leScanActive = false;
@@ -253,7 +300,17 @@ struct ErhaiBtHciShim {
   bool hasTxWork() const { return txReady || synthTxLen != 0; }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return scanFlushLen != 0 || advRandFlushLen != 0 || lateFlushLen != 0 || scoCsFlushLen != 0 ||
+           (rxLen != 0 && rxFramer.pos == 0);
+  }
+  bool leSecWaiting() const { return tb321fu_bt_lesec_waiting(&leSec); }
+  static bool emitLeSecCb(void *ctx, const uint8_t *pkt, size_t len)
+  {
+    return static_cast<ErhaiBtHciShim *>(ctx)->enqueueRx(pkt, len);
+  }
+  void tickLeSec(uint32_t nowMs)
+  {
+    tb321fu_bt_lesec_tick(&leSec, nowMs, emitLeSecCb, this);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -551,6 +608,18 @@ struct ErhaiBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
+      if (self) {
+        const uint32_t captured = uint32_t(f.total < sizeof(f.hdr) ? f.total : sizeof(f.hdr));
+        if (f.hdr[0] == 0x04u) {
+          tb321fu_bt_lesec_on_evt(&self->leSec, f.hdr, captured);
+        } else if (f.hdr[0] == 0x02u) {
+          if (self->lateCheckedThisFrame) {
+            self->lateCheckedThisFrame = false;
+          } else {
+            (void)tb321fu_bt_lesec_on_chip_acl(&self->leSec, f.hdr, captured);
+          }
+        }
+      }
       if (f.watchLeFeat && self && f.total == 15u) {
         for (size_t i = 0; i < 8u; ++i) self->leFeatures[i] = f.leMeta[i];
         self->hasLeFeatures = true;
@@ -792,11 +861,63 @@ struct ErhaiBtHciShim {
   }
 
   template <class Deliver>
+  bool flushLateHeld(Deliver &&deliver)
+  {
+    while (lateFlushPos < lateFlushLen) {
+      uint8_t tmp[12];
+      const size_t rem = lateFlushLen - lateFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, lateFlush[lateFlushPos + i]);
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, lateFlush[lateFlushPos + i], this);
+      lateFlushPos += took;
+      if (took < rem) return false;
+    }
+    lateFlushPos = 0;
+    lateFlushLen = 0;
+    return true;
+  }
+
+  template <class Deliver>
+  bool flushScoCsHeld(Deliver &&deliver)
+  {
+    while (scoCsFlushPos < scoCsFlushLen) {
+      uint8_t tmp[7];
+      const size_t rem = scoCsFlushLen - scoCsFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, scoCsFlush[scoCsFlushPos + i]);
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, scoCsFlush[scoCsFlushPos + i], this);
+      scoCsFlushPos += took;
+      if (took < rem) return false;
+    }
+    scoCsFlushPos = 0;
+    scoCsFlushLen = 0;
+    return true;
+  }
+
+  template <class Deliver>
   bool drainHeldRx(Deliver &&deliver)
   {
     if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
     if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    if (lateFlushPos < lateFlushLen && !flushLateHeld(deliver)) return false;
+    if (scoCsFlushPos < scoCsFlushLen && !flushScoCsHeld(deliver)) return false;
     return true;
+  }
+
+  void maybeRewriteScoCsBuf(uint8_t *buf, size_t len)
+  {
+    if (scoEnhPending && len == 7u && buf[0] == 0x04u && buf[1] == 0x0fu && buf[2] == 0x04u &&
+        buf[5] == 0x3du && buf[6] == 0x04u) {
+      buf[5] = 0x28u;
+      buf[6] = 0x04u;
+      scoEnhPending = false;
+    }
   }
 
   template <class Deliver>
@@ -806,7 +927,68 @@ struct ErhaiBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (lateDropRem > 0) {
+        const size_t eat = (n - totalAccepted) < lateDropRem ? (n - totalAccepted) : lateDropRem;
+        totalAccepted += eat;
+        lateDropRem -= eat;
+        continue;
+      }
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 &&
+          lateHoldLen == 0 && scoCsHoldLen == 0) break;
+
+      if (scoEnhPending && rxFramer.pos == 0 &&
+          advRandTrans == AdvRandTrans::Idle && scanTrans == ScanTrans::Idle &&
+          scanHoldLen == 0 && advRandHoldLen == 0 && lateHoldLen == 0 &&
+          (scoCsHoldLen > 0 || p[totalAccepted] == 0x04u)) {
+        const uint8_t b = p[totalAccepted++];
+        scoCsHold[scoCsHoldLen++] = b;
+        bool mismatch = false;
+        if (scoCsHoldLen == 2u && scoCsHold[1] != 0x0fu) mismatch = true;
+        else if (scoCsHoldLen == 3u && scoCsHold[2] != 0x04u) mismatch = true;
+        else if (scoCsHoldLen == 7u) {
+          maybeRewriteScoCsBuf(scoCsHold, scoCsHoldLen);
+          mismatch = true;
+        }
+        if (mismatch) {
+          for (size_t i = 0; i < scoCsHoldLen; ++i) scoCsFlush[i] = scoCsHold[i];
+          scoCsFlushPos = 0;
+          scoCsFlushLen = scoCsHoldLen;
+          scoCsHoldLen = 0;
+          if (!flushScoCsHeld(deliver)) break;
+        }
+        continue;
+      }
+
+      if (tb321fu_bt_lesec_has_pending_late(&leSec) && rxFramer.pos == 0 &&
+          scanHoldLen == 0 && advRandHoldLen == 0 && scoCsHoldLen == 0 &&
+          (lateHoldLen > 0 || p[totalAccepted] == 0x02u)) {
+        const uint8_t b = p[totalAccepted++];
+        lateHold[lateHoldLen++] = b;
+        bool decide = false;
+        size_t pktTotal = 0;
+        if (lateHoldLen >= 5u) {
+          pktTotal = 5u + (size_t(lateHold[3]) | (size_t(lateHold[4]) << 8));
+          if (pktTotal > kMaxRxFrameBytes || lateHoldLen >= pktTotal || lateHoldLen >= 11u) {
+            decide = true;
+          }
+        }
+        if (decide) {
+          const bool drop = (pktTotal <= kMaxRxFrameBytes) &&
+                            tb321fu_bt_lesec_on_chip_acl(&leSec, lateHold, uint32_t(lateHoldLen));
+          if (drop) {
+            lateDropRem = (pktTotal > lateHoldLen) ? (pktTotal - lateHoldLen) : 0u;
+            lateHoldLen = 0;
+          } else {
+            lateCheckedThisFrame = (pktTotal <= kMaxRxFrameBytes);
+            for (size_t i = 0; i < lateHoldLen; ++i) lateFlush[i] = lateHold[i];
+            lateFlushPos = 0;
+            lateFlushLen = lateHoldLen;
+            lateHoldLen = 0;
+            if (!flushLateHeld(deliver)) break;
+          }
+        }
+        continue;
+      }
 
       if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
@@ -835,6 +1017,7 @@ struct ErhaiBtHciShim {
         }
         const size_t expectLen = (advRandHoldLen >= 3u) ? (3u + size_t(advRandHold[2])) : 8u;
         if (mismatch) {
+          maybeRewriteScoCsBuf(advRandHold, advRandHoldLen);
           for (size_t i = 0; i < advRandHoldLen; ++i) advRandFlush[i] = advRandHold[i];
           advRandFlushPos = 0;
           advRandFlushLen = advRandHoldLen;
@@ -927,6 +1110,7 @@ struct ErhaiBtHciShim {
           if (csOp != expectedScanOpcode()) mismatch = true;
         }
         if (mismatch) {
+          maybeRewriteScoCsBuf(scanHold, scanHoldLen);
           for (size_t i = 0; i < scanHoldLen; ++i) scanFlush[i] = scanHold[i];
           scanFlushPos = 0;
           scanFlushLen = scanHoldLen;
@@ -951,7 +1135,9 @@ struct ErhaiBtHciShim {
         tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
-            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
+            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0) ||
+            (scoEnhPending && trial.pos == 0) ||
+            (tb321fu_bt_lesec_has_pending_late(&leSec) && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
@@ -1020,8 +1206,10 @@ struct ErhaiBtHciShim {
       evLen = 7u;
       break;
     case 0xfc7eu:  // Broadcom Enable_WBS (CYW43xx / Android libbt-vendor, 1..3 B)
+    case 0xfd02u:  // Broadcom BD_VSC_ENA_WBS
       ev[2] = 4u;
-      if (plen < 1u || plen > 3u) ev[6] = 0x12u;
+      if (opcode == 0xfc7eu && (plen < 1u || plen > 3u)) ev[6] = 0x12u;
+      else if (plen >= 1u) scoWbsHint = (params[0] != 0u);
       evLen = 7u;
       break;
     case 0xfc79u:
@@ -1123,7 +1311,7 @@ struct ErhaiBtHciShim {
   //   1 = forward txBuf[0..txHave) to WCN7860,
   //   2 = intercepted VSC / Erroneous Data Reporting command (reply queued in rxBuf).
   template <class Take>
-  int pullFrame(Take &&take)
+  int pullFrame(Take &&take, uint32_t nowMs = 0)
   {
     if (txReady) return 1;
     if (synthTxLen > 0) {
@@ -1212,6 +1400,18 @@ struct ErhaiBtHciShim {
           txNeed = 0;
           return 2;
         }
+        if (opcode == 0x0428u && txBuf[3] == 17u) {
+          uint8_t enh[63];
+          if (tb321fu_bt_build_enh_sco_from_0428(txBuf, 21u, scoWbsHint, 1u, enh) == 63u) {
+            memcpy(txBuf, enh, 63u);
+            txHave = 63u;
+            txNeed = 63u;
+            scoEnhPending = true;
+            ++scoTranslated;
+            txReady = true;
+            return 1;
+          }
+        }
         sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
@@ -1221,6 +1421,7 @@ struct ErhaiBtHciShim {
           txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
           ++leAclPbFixed;
         }
+        tb321fu_bt_lesec_on_host_acl(&leSec, txBuf, uint32_t(txNeed), nowMs);
       } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
         txHave = 0;
         txNeed = 0;

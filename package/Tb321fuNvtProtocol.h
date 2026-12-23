@@ -22,6 +22,7 @@ struct tb_nvt_bus {
     void *ctx;
     int (*xfer)(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len);
     void (*delay_ms)(void *ctx, unsigned ms);
+    int (*xfer_split)(void *ctx, const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len);
 };
 
 struct tb_nvt_reg { uint32_t addr; uint8_t mask; };

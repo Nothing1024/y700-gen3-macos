@@ -83,6 +83,11 @@ int tb_nvt_write_byte(struct tb_nvt_chip *c, uint32_t addr, uint8_t value) {
 
 static int read_at(struct tb_nvt_chip *c, uint32_t offset7, uint8_t *out, size_t len) {
     if (!len || len > TB_NVT_READ_MAX) return TB_NVT_ERR_PARAM;
+    if (c->bus->xfer_split) {
+        const uint8_t hdr[2] = {(uint8_t)(offset7 & 0x7fu), 0x00u};
+        if (!c->bus->xfer_split(c->bus->ctx, hdr, sizeof(hdr), out, len)) return 0;
+        return TB_NVT_ERR_BUS;
+    }
     memset(c->scratch, 0, len + 2);
     c->scratch[0] = (uint8_t)(offset7 & 0x7fu);
     if (c->bus->xfer(c->bus->ctx, c->scratch, c->rxbuf, len + 2)) return TB_NVT_ERR_BUS;

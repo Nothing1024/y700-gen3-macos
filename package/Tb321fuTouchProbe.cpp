@@ -31,11 +31,13 @@ extern void tb321fu_touch_screen_frame(unsigned count, const int *ids, const int
 extern void tb321fu_touch_screen_cancel(void) __attribute__((weak_import));
 extern volatile uint32_t tb321fu_screen_ready __attribute__((weak_import));
 extern void tb321fu_cpufreq_input_boost(void) __attribute__((weak_import));
+extern void tb321fu_gpu_input_boost(void) __attribute__((weak_import));
 }
 
 extern "C" {
 volatile uint32_t native_touch_stage_req = 0, native_touch_stage_done = 0, native_touch_step = 0;
 volatile uint32_t native_touch_frames = 0, native_touch_valid = 0, native_touch_contacts = 0, native_touch_hid_reports = 0;
+volatile uint32_t native_touch_split_spi = 0;
 volatile int native_touch_error = 0;
 volatile int native_touch_last_x = -1, native_touch_last_y = -1;
 volatile uint32_t native_touch_irq_stats[4];  // [0] 0=off,1=armed,2=err,9=storm; [1] irqs; [2] bad; [3] attach_rc
@@ -118,6 +120,31 @@ int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
     return rc;
 }
 
+int busXferSplit(void *ctx, const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+    Session *s = static_cast<Session *>(ctx);
+    int rc = geni_spi_transfer(&s->spi, tx, nullptr, tx_len, 1);
+    if (rc) {
+        if (!s->lastRc) s->lastRc = rc;
+        uint8_t dummy = 0;
+        (void)geni_spi_transfer(&s->spi, &dummy, nullptr, 1, 0);
+        return rc;
+    }
+    // In DMA TX-only mode, GENI_DMA_DONE fires once bytes leave DDR into the TX FIFO,
+    // before the SPI serializer finishes shifting bits out on the wire. Wait for
+    // GENI_STATUS_M_ACTIVE to clear before issuing Phase 2 (RX_ONLY) to avoid M_CMD_OVERRUN.
+    for (unsigned wait = 0; wait < 5000u; ++wait) {
+        if ((rd32(s->se.va, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE) == 0u) break;
+        ioDelayUs(nullptr, 1);
+    }
+    rc = geni_spi_transfer(&s->spi, nullptr, rx, rx_len, 0);
+    if (rc) {
+        if (!s->lastRc) s->lastRc = rc;
+        uint8_t dummy = 0;
+        (void)geni_spi_transfer(&s->spi, &dummy, nullptr, 1, 0);
+    }
+    return rc;
+}
+
 void busDelay(void *, unsigned ms) { IOSleep(ms); }
 
 void fail(unsigned step, int code) {
@@ -191,6 +218,9 @@ void publishContacts(const struct tb_nvt_pt_state &st, unsigned orient,
 
     if (cnt > 0 && &tb321fu_cpufreq_input_boost != nullptr) {
         tb321fu_cpufreq_input_boost();
+    }
+    if (cnt > 0 && &tb321fu_gpu_input_boost != nullptr) {
+        tb321fu_gpu_input_boost();
     }
     const bool screenActive = (&tb321fu_touch_screen_frame != nullptr) &&
                               (&tb321fu_screen_ready != nullptr) &&
@@ -352,7 +382,7 @@ bool stage3Identify(Session &s, unsigned hz) {
            s.level, s.div, static_cast<unsigned long long>(s.actualHz),
            s.spi.use_dma, lrc, lrx[0], lrx[1], lrx[2], lrx[3]);
 
-    s.bus = (struct tb_nvt_bus){&s, busXfer, busDelay};
+    s.bus = (struct tb_nvt_bus){&s, busXfer, busDelay, nullptr};
     static const unsigned order[4] = {0, 3, 1, 2};
     unsigned forced = 4;
     PE_parse_boot_argn("touch-mode", &forced, sizeof(forced));
@@ -480,11 +510,29 @@ void touchThread(void *, wait_result_t) {
         }
 
         native_touch_step = 10;
+        unsigned splitSpi = 1u;
+        PE_parse_boot_argn("touch-split-spi", &splitSpi, sizeof(splitSpi));
         struct tb_nvt_fw_info info;
-        r = tb_nvt_start_point_scanning(&s->chip, &info);
-        printf("[TB321FU-TOUCH] s4 PASS! fw_ver=0x%02x pid=0x%04x xy=%ux%u abs=%ux%u def=%d rst=0x%02x rc=%d orient=%u\n",
+        if (splitSpi) {
+            s->bus.xfer_split = busXferSplit;
+            r = tb_nvt_start_point_scanning(&s->chip, &info);
+            if (r == 0) {
+                native_touch_split_spi = 1u;
+            } else {
+                printf("[TB321FU-TOUCH] split-SPI self-check failed rc=%d -> falling back to full-duplex\n", r);
+                s->bus.xfer_split = nullptr;
+                s->lastRc = 0;
+                native_touch_split_spi = 0u;
+                r = tb_nvt_start_point_scanning(&s->chip, &info);
+            }
+        } else {
+            s->bus.xfer_split = nullptr;
+            native_touch_split_spi = 0u;
+            r = tb_nvt_start_point_scanning(&s->chip, &info);
+        }
+        printf("[TB321FU-TOUCH] s4 PASS! fw_ver=0x%02x pid=0x%04x xy=%ux%u abs=%ux%u def=%d rst=0x%02x rc=%d orient=%u split_spi=%u\n",
                info.fw_ver, info.pid, info.x_num, info.y_num, info.abs_x_max, info.abs_y_max,
-               info.defaulted, s->chip.dl_reset_state[0], r, s->orient);
+               info.defaulted, s->chip.dl_reset_state[0], r, s->orient, native_touch_split_spi);
         if (r && r != TB_NVT_ERR_FW) { fail(10, r); break; }
         native_touch_stage_done = 4;
         tb321fu_ramoops_flush();
@@ -546,7 +594,13 @@ void touchThread(void *, wait_result_t) {
                         }
                     } else if (++spiErrCount > 25u) {
                         spiErrCount = 0;
-                        printf("[TB321FU-TOUCH] SPI read recovery -> re-downloading fw\n");
+                        if (s->bus.xfer_split) {
+                            printf("[TB321FU-TOUCH] SPI read recovery -> disabling split-SPI and re-downloading fw\n");
+                            s->bus.xfer_split = nullptr;
+                            native_touch_split_spi = 0u;
+                        } else {
+                            printf("[TB321FU-TOUCH] SPI read recovery -> re-downloading fw\n");
+                        }
                         if (!tb_nvt_download_firmware(&s->chip, &fw)) {
                             (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                             if (ptState.mask != 0) {
@@ -586,7 +640,13 @@ void touchThread(void *, wait_result_t) {
                         (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                         if (++spiErrCount > 25u) {
                             spiErrCount = 0;
-                            printf("[TB321FU-TOUCH] decode recovery -> re-downloading fw\n");
+                            if (s->bus.xfer_split) {
+                                printf("[TB321FU-TOUCH] decode recovery -> disabling split-SPI and re-downloading fw\n");
+                                s->bus.xfer_split = nullptr;
+                                native_touch_split_spi = 0u;
+                            } else {
+                                printf("[TB321FU-TOUCH] decode recovery -> re-downloading fw\n");
+                            }
                             if (!tb_nvt_download_firmware(&s->chip, &fw)) {
                                 (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                                 if (ptState.mask != 0) {
