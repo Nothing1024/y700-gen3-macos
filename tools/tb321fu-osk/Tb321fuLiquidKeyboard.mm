@@ -161,9 +161,12 @@ static bool hasExternalKeyboardNow(void) {
     io_iterator_t _hidIter;
 }
 @property (strong) NSPanel *panel;
+@property (strong) NSVisualEffectView *fxView;
+@property (strong) NSButton *glassToggleBtn;
 @property (strong) NSTextField *preeditLabel;
 @property (strong) NSArray<NSButton *> *candButtons;
 @property (strong) NSMutableArray<TbGlassKeyButton *> *allKeys;
+@property (assign) BOOL liteBackdrop;
 @property (assign) BOOL cnMode;
 @property (assign) BOOL shiftOn;
 @property (assign) BOOL capsOn;
@@ -195,13 +198,15 @@ static bool hasExternalKeyboardNow(void) {
 
     NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, panelW, panelH)];
     fx.material = NSVisualEffectMaterialHUDWindow;
-    fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    fx.state = NSVisualEffectStateActive;
+    self.liteBackdrop = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency];
+    fx.blendingMode = self.liteBackdrop ? NSVisualEffectBlendingModeWithinWindow : NSVisualEffectBlendingModeBehindWindow;
+    fx.state = NSVisualEffectStateInactive;
     fx.wantsLayer = YES;
     fx.layer.cornerRadius = 20.0;
     fx.layer.masksToBounds = YES;
     fx.layer.borderWidth = 0.8;
     fx.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.22] CGColor];
+    self.fxView = fx;
     p.contentView = fx;
 
     // Candidate bar (top 40pt)
@@ -214,7 +219,7 @@ static bool hasExternalKeyboardNow(void) {
 
     NSMutableArray<NSButton *> *cbtns = [NSMutableArray array];
     CGFloat cx = 140.0;
-    CGFloat avail = panelW - 140.0 - 82.0;
+    CGFloat avail = panelW - 140.0 - 118.0;
     CGFloat cw = floor(avail / 6.0);
     for (int i = 0; i < 6; ++i) {
         NSButton *b = [NSButton buttonWithTitle:@"" target:self action:@selector(onCandClick:)];
@@ -227,6 +232,13 @@ static bool hasExternalKeyboardNow(void) {
         [cbtns addObject:b];
     }
     self.candButtons = cbtns;
+
+    NSButton *btnGlass = [NSButton buttonWithTitle:(self.liteBackdrop ? @"○" : @"◐") target:self action:@selector(onToggleBackdrop:)];
+    btnGlass.bezelStyle = NSBezelStyleRounded;
+    btnGlass.toolTip = @"Switch Liquid Glass / Lite backdrop (reduces WindowServer blur CPU)";
+    btnGlass.frame = NSMakeRect(panelW - 112, y + 4, 32, 30);
+    [fx addSubview:btnGlass];
+    self.glassToggleBtn = btnGlass;
 
     NSButton *btnPrev = [NSButton buttonWithTitle:@"◀" target:self action:@selector(onCandPrev:)];
     btnPrev.bezelStyle = NSBezelStyleRounded;
@@ -363,6 +375,22 @@ static bool hasExternalKeyboardNow(void) {
     }
 }
 
+- (void)onToggleBackdrop:(id)sender {
+    (void)sender;
+    self.liteBackdrop = !self.liteBackdrop;
+    if (self.fxView) {
+        self.fxView.blendingMode = self.liteBackdrop
+            ? NSVisualEffectBlendingModeWithinWindow
+            : NSVisualEffectBlendingModeBehindWindow;
+        self.fxView.layer.backgroundColor = self.liteBackdrop
+            ? [[NSColor windowBackgroundColor] colorWithAlphaComponent:0.92].CGColor
+            : NULL;
+    }
+    if (self.glassToggleBtn) {
+        self.glassToggleBtn.title = self.liteBackdrop ? @"○" : @"◐";
+    }
+}
+
 - (void)onKeyTap:(TbGlassKeyButton *)sender {
     const KeySpec s = sender.spec;
     switch (s.special) {
@@ -379,7 +407,7 @@ static bool hasExternalKeyboardNow(void) {
             [self refreshCandidates];
             return;
         case 6:
-            [self.panel orderOut:nil];
+            [self showPanel:NO];
             return;
         default: break;
     }
@@ -461,11 +489,18 @@ static bool hasExternalKeyboardNow(void) {
             f.origin.y = vf.origin.y + 12.0;
             [self.panel setFrame:f display:YES];
         }
+        if (self.fxView) {
+            self.fxView.blendingMode = self.liteBackdrop
+                ? NSVisualEffectBlendingModeWithinWindow
+                : NSVisualEffectBlendingModeBehindWindow;
+            self.fxView.state = NSVisualEffectStateActive;
+        }
         [self refreshKeyLabels];
         [self refreshCandidates];
         [self.panel orderFrontRegardless];
     } else {
         _preedit.clear();
+        if (self.fxView) self.fxView.state = NSVisualEffectStateInactive;
         [self.panel orderOut:nil];
     }
 }

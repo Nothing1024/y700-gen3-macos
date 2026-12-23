@@ -4,8 +4,10 @@
 
 > [!WARNING]
 > **高风险实验性项目，风险自负（No Warranty）**
-> - 本项目采用 **纯内存引导（`fastboot boot`）+ 独立 32 GiB `unixnu` 分区（`sda17`）** 双系统方案，**严禁执行 `fastboot flash`**，请务必提前备份全盘 GPT 与重要数据。
+> - 本项目支持 **纯内存零写盘启动（`fastboot boot`）** 与 **基于活动槽 `recovery_<slot>` 的脱线免电脑双系统持久化**（默认零改动原厂 `boot_<slot>` 与 Android `sda16`）。动手前请务必阅读 **[持久化刷入、双系统切换与无损升级指南](docs/INSTALL_AND_PERSISTENCE.md)** 并提前备份全盘 GPT、身份分区及原厂引导分区。
 > - 本仓库 **不包含** 任何 Qualcomm / Lenovo 专有固件二进制（`.bin` / `.mbn` / `.fw` / `.tlv` / `FirmwareBytes.inc` / `Nt01ZapImage.h`），也 **不包含** 任何 Apple macOS IPSW 镜像。用户须从自有设备合法提取固件（参见 [`proprietary-files.txt`](proprietary-files.txt)）。
+
+**核心文档**：[持久化刷入与双系统教程](docs/INSTALL_AND_PERSISTENCE.md) · [`26C62` 无损升级就绪清单](docs/wave5c-26c62-readiness.md) · [专有固件清单](proprietary-files.txt)
 
 ---
 
@@ -40,19 +42,18 @@
 | 模块 | 状态 | 说明 |
 |---|---|---|
 | **CPU / SMP / PAC** | 已完成 | 8 核全部上线，8 核 EL1 `FEAT_PAuth`（五组密钥 + `PACIA`/`AUTIA`）验证通过；EPSS 分簇调频、L3/DDR 调频、AOSS QMP 空闲睡眠、WFI 跳过冗余缓存刷写 |
-| **GPU / Metal** | 可用（持续优化） | Adreno 750v2 GMU + HWSCHED + 纯 C11/Non-ARC ObjC `Metal2Adreno.bundle`；`903 MHz` OPP + LLCC + DCVS + GX 0 V IFPC + 12 档 ACD；见下方待上机验证项 |
-| **显示 / 刷新率 / 旋转** | 已完成 | `1600×2560 @ 120 Hz` DPU SMMU CB3 直出、VBlank IRQ 动态门控（空载 `-98%`）、DPU MDP 无毛刺降频（`514 → 325 MHz` SVS）、KTZ8866 亮度调节、HiDPI 覆盖（150%/175%/200%）、四向自动/手动旋转（`tb321fu-rotated`）、去除 `Mac17,11` 刘海/圆角裁切 |
-| **触控 / 按键 / 软键盘** | 已完成 | Novatek NT36523N 多点触控（`NativeHidInput`，1:1 无错位坐标映射）、音量/电源物理键、悬浮软键盘（`tb321fu-osk`）、状态栏工具（`Tb321fuStatus.app`） |
-| **存储 / 持久化 / 安全** | 已完成 | `VerifiedRoot` 三窗口（`OS` + `SystemOS` + `App`，64 MiB 哈希缓存）+ 13 GiB 持久化 APFS `Data` + 加密 Swap + `AppleKeyStore` 替身；`ShengUfs` 驱动硬锁 `sda17` 保障 Android 双系统安全 |
-| **Wi-Fi (WCN7850)** | 可用 | `Ath12kWifi` + 4K 签名 `unixnu-wpa_supplicant` + `tb321fu-airportd-kick`；实测 5 GHz 关联 `5180 MHz` / `780 Mbps`；已修复 6 GHz 回退扫描卡死与 `cfg80211` 扫描看门狗 |
-| **视频硬解 (Iris33)** | 可用（持续优化） | H.264 / HEVC / VP9 / AV1 硬件解码（`QcomIris` + `Tb321fuVideoService.bundle`）；支持 Iris33 空闲自动挂起释放 `mmcx`/`mxc`/`MM1` |
-| **音频 (AudioReach + AW882xx)** | 基本可用 | ADSP PAS 启动 + 双 AW882xx 扬声器驱动 + `ShengAudio.driver` HAL |
-| **温控 / 电池 / SMC** | 已完成 | TSENS 多温区采样（`PadThermal` / `Tb321fuThermalLevel`）+ 四层温控守护（`tb321fu-thermald`）+ 电量/充电状态与 SMC 协议上报（`Tb321fuBattery`） |
-| **USB-C & 零重启调试** | 已完成 | USB Host (`xHCI`) + Device (`xDCI` CDC-NCM) + `tb321fu-diagd`（`:17321`）+ 主机客户端 `scripts/tb321fu-diag.py` |
-| **蓝牙 (WCN7850)** | 部分可用（WIP） | `QcaBluetooth` HCI UART 初始化与扫描已打通，配对/重连稳定性仍需完善 |
-| **原生 16 KiB 页 (R7-16K)** | 计划中 | 当前运行原生 4 KiB 页；16 KiB 迁移待后续推进 |
-| **整机休眠 / 唤醒** | 未支持 | 当前设置 `sleep-disabled = 1` |
-| **麦克风 / 摄像头 / DP AltMode** | 未支持 | 尚未适配 |
+| **GPU / Metal (`NativeMetal V2`)** | 已完成 | Adreno 750v2 GMU + HWSCHED + **原生 `UniXNU/NativeMetal V2`（`NativeAdrenoMetal.bundle`，零 Vulkan/Turnip，153 条 A750v2 预编译着色器 + `ci-mps=0` 钩子）**；4 档动态 DCVS（`231/629/720/903 MHz`）+ LLCC + GX 0 V IFPC + 12 档 ACD；实测 `compute_abs_err=0`、零超时 |
+| **显示 / 120 Hz / 护眼 / 旋转** | 已完成 | `1600×2560 @ 120 Hz` DPU SMMU CB3 直出、VBlank IRQ 动态门控（空载 `-98%`）、**DPU 10.0 DSPP PCC 硬件护眼色温（`kern.tb321fu.nightshift`）**、KTZ8866 亮度调节、Display P3 持久化、HiDPI 覆盖、**6 轴 IMU 四向自动旋屏（`tb321fu-rotated`）**、去除 `Mac17,11` 刘海裁切 |
+| **触控 / 键盘 / 锁屏 / 工具集** | 已完成 | Novatek NT36523N 分段 SPI-DMA 触控 + **11 项原生触控板手势引擎**、**液态玻璃拼音软键盘（`tb321fu-liquidkbd`，含玻璃/轻量切换）**、原生 PIN/九宫格锁屏底座（`tb321fu-unlockd`）、IPA Catalyst 转换器、游戏模式、状态栏控制中心（`Tb321fuStatus.app`） |
+| **存储 / 持久化 / 安全门禁** | 已完成 | `VerifiedRoot` 三窗口 + 13 GiB 持久化 APFS `Data` + 加密 Swap + ROSV `/Library/Apple` 自动迁移；`ShengUfs` 硬锁 `sda17` + **默认 `--preserve-data` 12 项护栏无损升级脚本**；无电脑看门狗 `tb321fu-bootguard`、默认关闭且令牌鉴权的 `tb321fu-diagd`、脱敏采集器 `tb321fu-collect-diag` |
+| **Wi-Fi 7 (WCN7850)** | 已完成 | `Ath12kWifi` + 4K 签名 `unixnu-wpa_supplicant` + `tb321fu-airportd-kick`；实测 5 GHz 650–866 Mbps；支持可选 5 GHz 信道级漫游 / 802.11 PS 及被动 AWDL 底座（默认零干扰关闭） |
+| **蓝牙 (WCN7850)** | 已完成 | 原生未修改 `bluetoothd` 常驻（`State: On` / `BCM_4388C2`）、BLE GATT MTU 512、HCI TX-Guard 与 LE/SCO 协议加固 |
+| **视频硬解 (Iris33)** | 已完成 | H.264（实测 `151 fps`）/ HEVC（实测 `158 fps`）/ VP9 / AV1 硬件解码（`QcomIris` + `Tb321fuVideoService.bundle`）；空闲自动挂起释放 `mmcx`/`mxc`/`MM1` |
+| **音频 (AudioReach + AW882xx)** | 可用 | ADSP PAS 启动 + 双 AW882xx 扬声器驱动 + `ShengAudio.driver` HAL；新增可选 LPASS DMIC 录音通道（`audio-mic=1`） |
+| **电池 / RTC / 温控 / 电源** | 已完成 | TSENS 多温区采样 + 四层温控守护；**PMK8550 只读硬件 RTC（跨重启精准校时）**、**80% 充电保护上限（`kern.tb321fu.charge_limit`）**、显示息屏/PSCI 空闲底座 |
+| **双 USB-C 并发与 DP Alt-Mode** | 底座就绪（DP 未出图） | USB Host (`xHCI`) / Device (`xDCI` CDC-NCM) 已用；单 DWC3 双 C 口并发仲裁器（`Tb321fuDualC` 保护 PD 充电零断流）与 DP 1.4 控制器只读探针 / 两阶段热拔出 SMMU 防护已就绪，完整 QMP PHY + AUX/Link Training + DPU 第二显示管线出图待补齐 |
+| **相机底座 (Titan 880)** | 实验性（默认关） | 可选只读 CAMSS/CPAS 探针（`cam-probe=1`）+ 定点 RAW10 ISP 核心 + CoreMediaIO 扩展骨架 |
+| **原生 16 KiB 页 / 完整 S2Idle** | 计划中 | 当前运行原生 4 KiB 页；16 KiB 迁移与完整深度休眠唤醒持续推进中 |
 
 ---
 
@@ -178,54 +179,57 @@ export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 ./unixnu build kernel --os macos-27
 ./unixnu build userdata --os macos-27
 
-# 3) 构建 Metal2Adreno.bundle、用户态 UX 工具、Wi-Fi 运行时与 diagd
+# 3) 构建 NativeAdrenoMetal.bundle（默认主栈）、用户态 UX 工具、Wi-Fi 运行时与 diagd
 cd ../../y700-gen3-macos
-python3 scripts/build-tb321fu-m2a-macos27.py
-python3 scripts/build-tb321fu-ux-tools.py
-python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
-python3 tools/tb321fu-diagd/build.py .cache/tb321fu-diagd-stage
+env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py --seed-pack .cache/nm-macos27/a750-air-cache.nmpack
+env -u SDKROOT python3 scripts/build-tb321fu-ux-tools.py
+env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
+env -u SDKROOT python3 tools/tb321fu-diagd/build.py .cache/tb321fu-diagd-stage
 ```
 
-### 4. 写入独立分区（仅首次）与纯内存引导
+### 4. 写入独立分区、纯内存引导与脱线持久化
 
-1. **首次写入 `sda17`（仅限已规划 32 GiB `unixnu` 分区的设备）**：
+详细备份、防变砖红线、`recovery_<slot>` 免电脑双系统持久化与可选 `sda17` 扩容步骤请务必阅读 **[docs/INSTALL_AND_PERSISTENCE.md](docs/INSTALL_AND_PERSISTENCE.md)**。
+
+1. **写入或无损升级 `sda17` 系统窗口（默认 `--preserve-data`，自带 12 项护栏与 SHA-256 回读）**：
    ```sh
-   # 带 12 项硬件/GPT/容量/未挂载保护及写后全量 SHA-256 回读校验
-   python3 scripts/stream-tb321fu-sda17-root.py --serial <你的设备序列号>
+   python3 scripts/stream-tb321fu-sda17-root.py --serial <DEVICE_SERIAL> --dry-run
    ```
 2. **打包引导镜像**：
    ```sh
-   # 首次初始化 13 GiB Data 分区时生成 initdata + live 两个镜像；日常迭代可加 --live-only
-   python3 scripts/pack-tb321fu-macos27-gate2.py --live-only
+   # 默认发行版（无 diagd 端口，内置 tb321fu-bootguard 无电脑自动解除看门狗）
+   env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave5_smooth --live-only
+
+   # 如需联机诊断调试，显式追加 --dev-diagd（自动生成 0600 独立令牌，勿泄露/勿刷入持久化分区）
+   env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave5_smooth_dev --live-only --dev-diagd
    ```
-3. **纯内存引导（切勿 `flash`）**：
+3. **纯内存引导（首次验稳必走）**：
    ```sh
-   fastboot -s <你的设备序列号> boot ../out_images/tb321fu_macos27_gate2_live.img
+   fastboot -s <DEVICE_SERIAL> boot ../out_images/tb321fu_macos27_wave5_smooth_live.img
    ```
 
-### 5. 零重启实时诊断（`tb321fu-diag.py`）
+### 5. 零重启实时诊断（仅 `--dev-diagd` 开发版镜像）
 
-开机后可通过 USB CDC-NCM 或局域网连接设备上的 `tb321fu-diagd`（端口 `17321`）：
+开机后可通过 USB CDC-NCM 连接带令牌鉴权的 `tb321fu-diagd`（端口 `17321`，未携带令牌返回 `401`）：
 
 ```sh
-python3 scripts/tb321fu-diag.py ping
-python3 scripts/tb321fu-diag.py telemetry
-python3 scripts/tb321fu-diag.py disarm          # 解除 180s 自动重启保护（autoreset=0）
-python3 scripts/tb321fu-diag.py screenshot /tmp/screen.png
+python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5_smooth_dev_diagd.token ping
+python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5_smooth_dev_diagd.token telemetry
+python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5_smooth_dev_diagd.token metal
+python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5_smooth_dev_diagd.token screenshot /tmp/screen.png
 ```
 
 ---
 
 ## 已知问题与后续计划
 
-- **已实机验收的最新修复（2026-12-22）**：
-  - `Metal2Adreno`：禁用存在竞态的 `WebKit.GPU` `xproc_ubwc` 路径（消除 Safari 网页闪屏）、为双平面视频 `IOSurface`（`420v`/`420f`/`x420`/`xf20`）增加命令级引用计数并修正 NV12 DMA 同步（消除视频与广告抽搐）
-  - `Adreno 750`：增加 `IOSimpleLock` 引用计数 `gxKeepaliveAcquire/Release` 与 DCVS `autoIfpcPause`（120 Hz 视频/滚动期间保持供电零 IFPC 抖动，空闲 400 ms 后自动释放回落 0 V IFPC）
-  - `Tb321fuDpuPower` + `PadRpmhVote`：修正 SM8650 BCM `VOTE_X`/`VOTE_Y` 位域与聚合顺序，将 `MC0`/`SH0` `2500 MB/s` 显示 DDR 底线延后至 `nt01_gpu_published == 1` 后生效（避免提前覆盖 UEFI 峰值投票阻塞 GPU `enterBcmLease()`），并输出 `MDP_INTF_1` 帧计数与状态遥测
+- **Wave 0 → Wave 5 全栈实机验收里程碑（2026-12-23）**：
+  - 默认图形栈切换为 **`UniXNU/NativeMetal V2`**（零 Vulkan/Turnip，153 条预编译着色器 + `ci-mps=0` 钩子 + 4 档 GPU DCVS `231/629/720/903 MHz`），消除 Safari 闪屏
+  - 全量落地 Wave 0–5 生态与硬件能力：13 项 XNU 12377 稳定补丁、`tb321fu-bootguard`、`driver_obj_audit`（166 目标 0 错）、11 手势触控、液态玻璃拼音键盘、原生锁屏底座、PMK8550 RO RTC、80% 充电保护、DPU 10.0 PCC 护眼色温、Dual-C 并发仲裁与 DP 热拔出防护、IMU 自动旋屏、`--preserve-data` 无损升级与 `26C62` 就绪清单
+  - 24/24 宿主机 ASan+UBSan 与单元测试通过
 - **已知限制**：
-  - 蓝牙设备连接/音频稳定性待修复
-  - 尚未支持原生 16 KiB 页（`R7-16K`）、系统休眠唤醒、麦克风、摄像头与 USB-C DP AltMode
-  - 依赖 `fastboot boot` 纯内存引导，重启后回到原厂 Android 系统
+  - 尚未支持原生 16 KiB 页（`R7-16K`）与完整整机深度休眠（S2Idle）
+  - 摄像头仅开放可选只读探针与 RAW10 ISP 骨架，尚未完成传感器实机出流；原生双向 AirDrop 仍待 AWDL DBS 链路联调
 
 ---
 

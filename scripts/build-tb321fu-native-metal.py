@@ -428,7 +428,7 @@ def link_audit_and_sign(
     if nir_lib.stat().st_size < 1_000_000:
         raise SystemExit(f"libnir.a looks like a stub ({nir_lib.stat().st_size} B); apply freedreno-tools-nir.patch")
 
-    print("[4/5] Compiling NativeAdrenoMetalV2.mm and linking 4 KiB-aligned arm64e bundle...", flush=True)
+    print("[4/5] Compiling NativeAdrenoMetalV2.mm + TB321FU shim and linking 4 KiB-aligned arm64e bundle...", flush=True)
     objc_obj = stage / "obj/NativeAdrenoMetalV2.o"
     objc_obj.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -455,6 +455,26 @@ def link_audit_and_sign(
         check=True,
     )
 
+    shim_src = DEVICE / "tools/tb321fu-nmv2-shim/tb321fu_nmv2_shim.mm"
+    shim_obj = stage / "obj/tb321fu_nmv2_shim.o"
+    if not shim_src.is_file():
+        raise SystemExit(f"Missing TB321FU NM-V2 shim: {shim_src}")
+    subprocess.run(
+        [
+            clangxx,
+            "-target", "arm64e-apple-macos27.0",
+            "-isysroot", str(sdk),
+            "-std=c++20", "-O2", "-g", "-DNDEBUG=1",
+            "-fno-exceptions", "-fno-objc-exceptions",
+            "-fstack-protector-strong",
+            "-Wall", "-Wextra",
+            "-c", str(shim_src),
+            "-o", str(shim_obj),
+        ],
+        env=env,
+        check=True,
+    )
+
     out_bin_raw = stage / "NativeAdrenoMetal.raw"
     linkmap_path = stage / "NativeAdrenoMetal.map"
     link_cmd = [
@@ -466,6 +486,7 @@ def link_audit_and_sign(
         "-Wl,-dead_strip",
         f"-Wl,-map,{linkmap_path}",
         str(objc_obj),
+        str(shim_obj),
         str(rust_lib),
         str(pm4_lib),
         str(air_lib),
