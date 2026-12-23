@@ -201,6 +201,33 @@ fi
             say "configured ScreenSharingServer preventHighPerformanceConnections=true"
     }
     [ -f "$ss.plist" ] && /bin/chmod 644 "$ss.plist" 2>/dev/null || true
+
+    # 4. One-time Wave 2 migration: remove legacy pre-Wave-2 org.tb321fu.osk.plist left on persistent
+    #    Data partitions so Apple's black Accessibility Keyboard (Assistive Control) does not launch
+    #    on top of Wave 2's Liquid Glass Pinyin keyboard (org.tb321fu.liquidkbd).
+    if [ ! -f "$dir/migrated-liquidkbd" ] && [ -f /Library/LaunchAgents/org.tb321fu.liquidkbd.plist ]; then
+        if [ -f /Library/LaunchAgents/org.tb321fu.osk.plist ]; then
+            /bin/rm -f /Library/LaunchAgents/org.tb321fu.osk.plist &&
+                say "removed legacy org.tb321fu.osk.plist in favor of org.tb321fu.liquidkbd"
+        fi
+        for home in /Users/*; do
+            uid=$(/usr/bin/stat -f %u "$home" 2>/dev/null) || continue
+            gid=$(/usr/bin/stat -f %g "$home" 2>/dev/null) || continue
+            user=$(/usr/bin/stat -f %Su "$home" 2>/dev/null) || continue
+            if [ "$uid" -ge 501 ] && [ -n "$user" ]; then
+                /bin/launchctl bootout "gui/$uid/org.tb321fu.osk" >/dev/null 2>&1 || true
+                ua_plist="$home/Library/Preferences/com.apple.universalaccess.plist"
+                if [ -f "$ua_plist" ]; then
+                    /usr/bin/defaults write "$ua_plist" virtualKeyboardOnOff -bool false >/dev/null 2>&1 || true
+                    /usr/sbin/chown "$uid:$gid" "$ua_plist" >/dev/null 2>&1 || true
+                fi
+                if /bin/launchctl print "gui/$uid" >/dev/null 2>&1 && [ -x /private/var/ngpu/bin/tb321fu-osk ]; then
+                    /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /private/var/ngpu/bin/tb321fu-osk --hide >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+        /usr/bin/touch "$dir/migrated-liquidkbd" 2>/dev/null || true
+    fi
 )
 
 trap 'save || say "could not save NVRAM"; /usr/bin/touch "$clock"; exit 0' TERM INT HUP
