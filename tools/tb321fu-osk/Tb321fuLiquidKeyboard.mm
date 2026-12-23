@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // tb321fu-liquidkbd: Liquid Glass K1-K5 Virtual Keyboard with BSD-clean built-in Chinese Pinyin engine
-// (and optional runtime dlopen("librime.1.dylib") hook if BSD-3 librime is installed by the user).
+// and native macOS Lock Screen / LoginWindow support via SkyLight SLSSpaceSetAbsoluteLevel(500) +
+// IOHIDEventSystemClientDispatchEvent (immune to Secure Event Input).
 //
 // Features:
-//   - Non-activating translucent NSVisualEffectView NSPanel (never steals focus from Safari/Terminal/Editor)
+//   - Non-activating translucent NSVisualEffectView NSPanel (never steals focus)
 //   - Full K1-K5 rows (Esc/Numbers, QWERTY, ASDF, ZXCV, Modifiers/Space/Arrows + En/中 toggle)
 //   - Candidate bar with clickable Pinyin candidates + paging + Latin fallback
+//   - Seamless Lock Screen & LoginWindow presentation positioned cleanly above Enter Password
+//     and below the Lock Screen clock, auto-dismissing upon unlock
 //   - Hardware-keyboard IOKit auto-hide via Tb321fuOskPolicy.h
 //   - Darwin notifications: org.tb321fu.liquidkbd.{toggle,show,hide}
 //   - CLI: tb321fu-liquidkbd [--daemon|--show|--hide|--toggle|--probe]
@@ -14,16 +17,146 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <notify.h>
 #include <os/log.h>
 #include <string>
 #include <vector>
 #include "Tb321fuOskPolicy.h"
+#include "Tb321fuLockKbdPolicy.h"
 #include "Tb321fuPinyinCore.h"
 
 static NSString *const kNotifyToggle = @"org.tb321fu.liquidkbd.toggle";
 static NSString *const kNotifyShow   = @"org.tb321fu.liquidkbd.show";
 static NSString *const kNotifyHide   = @"org.tb321fu.liquidkbd.hide";
+
+typedef Boolean (*UABoolGetFn)(void);
+typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
+                                       Boolean dwell,
+                                       Boolean startStopAssistiveControl,
+                                       Boolean startStopDwell);
+
+typedef struct {
+    bool ready;
+    UABoolGetFn isEnabled;
+    UAVirtualKeyboardSetFn setEnabled;
+} LegacyUaBridge;
+
+static LegacyUaBridge gLegacyUa;
+
+static bool loadLegacyUaBridge(void) {
+    if (gLegacyUa.ready) return true;
+    static const char *const kLibs[] = {
+        "/System/Library/PrivateFrameworks/UniversalAccess.framework/Frameworks/UniversalAccessCore.framework/UniversalAccessCore",
+        "/System/Library/PrivateFrameworks/UniversalAccess.framework/UniversalAccess",
+        "/usr/lib/libUniversalAccess.dylib",
+    };
+    for (size_t i = 0; i < sizeof(kLibs) / sizeof(kLibs[0]); ++i) {
+        void *h = dlopen(kLibs[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!h) continue;
+        UABoolGetFn isEn = (UABoolGetFn)dlsym(h, "UAVirtualKeyboardIsEnabled");
+        UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(h, "UAVirtualKeyboardSetEnabled");
+        if (isEn && setEn) {
+            gLegacyUa.ready = true;
+            gLegacyUa.isEnabled = isEn;
+            gLegacyUa.setEnabled = setEn;
+            return true;
+        }
+    }
+    return false;
+}
+
+// SkyLight high-level space bridge so Liquid Glass keyboard renders directly over macOS Lock Screen / LoginWindow.
+typedef uint32_t CGSConnectionID;
+typedef uint64_t CGSSpaceID;
+typedef CGSConnectionID (*SLSMainConnFn)(void);
+typedef CGSSpaceID (*SLSSpaceCreateFn)(CGSConnectionID, int, CFDictionaryRef);
+typedef int (*SLSSpaceSetLevelFn)(CGSConnectionID, CGSSpaceID, int);
+typedef void (*SLSSpacesArrayFn)(CGSConnectionID, CFArrayRef);
+typedef void (*SLSWinSpacesFn)(CGSConnectionID, CFArrayRef, CFArrayRef);
+
+typedef struct {
+    bool ready;
+    SLSMainConnFn mainCid;
+    SLSSpaceCreateFn spaceCreate;
+    SLSSpaceSetLevelFn spaceSetLevel;
+    SLSSpacesArrayFn showSpaces;
+    SLSSpacesArrayFn hideSpaces;
+    SLSWinSpacesFn addWins;
+    SLSWinSpacesFn removeWins;
+    CGSSpaceID lockSpace;
+} SkyLightBridge;
+
+static SkyLightBridge gSls;
+
+static bool loadSkyLightBridge(void) {
+    if (gSls.ready) return true;
+    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
+    if (!sl) return false;
+    gSls.mainCid = (SLSMainConnFn)dlsym(sl, "SLSMainConnectionID");
+    gSls.spaceCreate = (SLSSpaceCreateFn)dlsym(sl, "SLSSpaceCreate");
+    gSls.spaceSetLevel = (SLSSpaceSetLevelFn)dlsym(sl, "SLSSpaceSetAbsoluteLevel");
+    gSls.showSpaces = (SLSSpacesArrayFn)dlsym(sl, "SLSShowSpaces");
+    gSls.hideSpaces = (SLSSpacesArrayFn)dlsym(sl, "SLSHideSpaces");
+    gSls.addWins = (SLSWinSpacesFn)dlsym(sl, "SLSAddWindowsToSpaces");
+    gSls.removeWins = (SLSWinSpacesFn)dlsym(sl, "SLSRemoveWindowsFromSpaces");
+    gSls.ready = (gSls.mainCid && gSls.spaceCreate && gSls.spaceSetLevel &&
+                  gSls.showSpaces && gSls.hideSpaces && gSls.addWins && gSls.removeWins);
+    return gSls.ready;
+}
+
+// Private IOKit HID Event System client for Lock Screen / Secure Input keyboard injection
+// (authorized by com.apple.private.hid.client.event-dispatch).
+typedef CFTypeRef (*HidClientCreateFn)(CFAllocatorRef);
+typedef CFTypeRef (*HidCreateKbdEventFn)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+typedef void (*HidDispatchEventFn)(CFTypeRef, CFTypeRef);
+
+typedef struct {
+    bool ready;
+    CFTypeRef client;
+    HidCreateKbdEventFn createKbd;
+    HidDispatchEventFn dispatch;
+} HidDispatchBridge;
+
+static HidDispatchBridge gHid;
+
+static bool loadHidDispatchBridge(void) {
+    if (gHid.ready) return true;
+    void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    if (!iok) return false;
+    HidClientCreateFn createCli = (HidClientCreateFn)dlsym(iok, "IOHIDEventSystemClientCreate");
+    if (!createCli) createCli = (HidClientCreateFn)dlsym(iok, "IOHIDEventSystemClientCreateSimpleClient");
+    gHid.createKbd = (HidCreateKbdEventFn)dlsym(iok, "IOHIDEventCreateKeyboardEvent");
+    gHid.dispatch = (HidDispatchEventFn)dlsym(iok, "IOHIDEventSystemClientDispatchEvent");
+    if (!createCli || !gHid.createKbd || !gHid.dispatch) return false;
+    gHid.client = createCli(kCFAllocatorDefault);
+    gHid.ready = (gHid.client != NULL);
+    return gHid.ready;
+}
+
+static bool dispatchHidKey(uint32_t usage, bool down) {
+    if (!gHid.ready || !usage) return false;
+    CFTypeRef ev = gHid.createKbd(kCFAllocatorDefault, mach_absolute_time(), 0x07u, usage, down ? true : false, 0u);
+    if (!ev) return false;
+    gHid.dispatch(gHid.client, ev);
+    CFRelease(ev);
+    return true;
+}
+
+static bool isScreenLockedOrLoginWindowNow(void) {
+    CFDictionaryRef d = CGSessionCopyCurrentDictionary();
+    if (!d) return true; // Pre-login LoginWindow session has no Aqua CGSession dict
+    bool locked = false;
+    CFTypeRef v = CFDictionaryGetValue(d, CFSTR("CGSSessionScreenIsLocked"));
+    if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        locked = CFBooleanGetValue((CFBooleanRef)v) != false;
+    } else if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int n = 0;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n)) locked = (n != 0);
+    }
+    CFRelease(d);
+    return locked;
+}
 
 typedef struct {
     const char *label;
@@ -63,7 +196,26 @@ static const KeySpec kRow5[] = {
     {"⌨", "⌨", 0, 1.1, 6},
 };
 
-static void sendKeyCode(CGKeyCode code, CGEventFlags flags) {
+static void sendKeyCode(CGKeyCode code, CGEventFlags flags, bool preferHidDispatch) {
+    if (preferHidDispatch && loadHidDispatchBridge()) {
+        const uint32_t usage = tb_mac_keycode_to_hid_usage(code);
+        if (usage) {
+            const bool sh = (flags & kCGEventFlagMaskShift) != 0;
+            const bool ct = (flags & kCGEventFlagMaskControl) != 0;
+            const bool op = (flags & kCGEventFlagMaskAlternate) != 0;
+            const bool cm = (flags & kCGEventFlagMaskCommand) != 0;
+            if (sh) dispatchHidKey(0xe1u, true);
+            if (ct) dispatchHidKey(0xe0u, true);
+            if (op) dispatchHidKey(0xe2u, true);
+            if (cm) dispatchHidKey(0xe3u, true);
+            const bool ok = dispatchHidKey(usage, true) && dispatchHidKey(usage, false);
+            if (cm) dispatchHidKey(0xe3u, false);
+            if (op) dispatchHidKey(0xe2u, false);
+            if (ct) dispatchHidKey(0xe0u, false);
+            if (sh) dispatchHidKey(0xe1u, false);
+            if (ok) return;
+        }
+    }
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     CGEventRef dn = CGEventCreateKeyboardEvent(src, code, true);
     CGEventRef up = CGEventCreateKeyboardEvent(src, code, false);
@@ -82,7 +234,6 @@ static void sendKeyCode(CGKeyCode code, CGEventFlags flags) {
 
 static void sendUnicodeString(NSString *str) {
     if (str.length == 0) return;
-    // macOS CGEventKeyboardSetUnicodeString caps each event at 20 UTF-16 code units; chunk at 16.
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     NSUInteger offset = 0;
     while (offset < str.length) {
@@ -153,12 +304,16 @@ static bool hasExternalKeyboardNow(void) {
 
 @interface TbLiquidKeyboardApp : NSObject <NSApplicationDelegate> {
     tb321fupinyin::PinyinEngine _pinyin;
+    Tb321fuLockKbdPolicy _lockPolicy;
+    bool _screenLockedKnown;
+    bool _inLockSpace;
     std::string _preedit;
     std::vector<std::string> _candidates;
     size_t _candPage;
     CGFloat _builtWidth;
     IONotificationPortRef _hidPort;
     io_iterator_t _hidIter;
+    io_iterator_t _hidTermIter;
 }
 @property (strong) NSPanel *panel;
 @property (strong) NSVisualEffectView *fxView;
@@ -176,6 +331,35 @@ static bool hasExternalKeyboardNow(void) {
 @end
 
 @implementation TbLiquidKeyboardApp
+
+- (void)attachPanelToLockSpace:(BOOL)attach {
+    if (!self.panel || !loadSkyLightBridge()) return;
+    CGSConnectionID cid = gSls.mainCid();
+    if (attach) {
+        if (!gSls.lockSpace) {
+            gSls.lockSpace = gSls.spaceCreate(cid, 1, NULL);
+            if (gSls.lockSpace) {
+                (void)gSls.spaceSetLevel(cid, gSls.lockSpace, 500);
+            }
+        }
+        if (!gSls.lockSpace) return;
+        self.panel.level = (NSWindowLevel)3000;
+        NSArray *spArr = @[@(gSls.lockSpace)];
+        NSArray *wArr = @[@(self.panel.windowNumber)];
+        gSls.showSpaces(cid, (__bridge CFArrayRef)spArr);
+        gSls.addWins(cid, (__bridge CFArrayRef)wArr, (__bridge CFArrayRef)spArr);
+        _inLockSpace = true;
+    } else if (_inLockSpace) {
+        if (gSls.lockSpace) {
+            NSArray *spArr = @[@(gSls.lockSpace)];
+            NSArray *wArr = @[@(self.panel.windowNumber)];
+            gSls.removeWins(cid, (__bridge CFArrayRef)wArr, (__bridge CFArrayRef)spArr);
+            gSls.hideSpaces(cid, (__bridge CFArrayRef)spArr);
+        }
+        self.panel.level = NSFloatingWindowLevel;
+        _inLockSpace = false;
+    }
+}
 
 - (void)buildPanel {
     NSScreen *scr = [NSScreen mainScreen];
@@ -324,6 +508,11 @@ static bool hasExternalKeyboardNow(void) {
 }
 
 - (void)refreshCandidates {
+    if (_inLockSpace) {
+        self.preeditLabel.stringValue = @"LOCK · EN";
+        for (NSButton *b in self.candButtons) b.hidden = YES;
+        return;
+    }
     if (!self.cnMode || _preedit.empty()) {
         self.preeditLabel.stringValue = self.cnMode ? @"拼音" : @"EN";
         for (NSButton *b in self.candButtons) b.hidden = YES;
@@ -400,6 +589,7 @@ static bool hasExternalKeyboardNow(void) {
         case 4: self.cmdOn = !self.cmdOn; [self refreshKeyLabels]; return;
         case 7: self.capsOn = !self.capsOn; [self refreshKeyLabels]; return;
         case 5:
+            if (_inLockSpace) return; // Keep raw ASCII on Lock Screen password entry
             self.cnMode = !self.cnMode;
             _preedit.clear();
             _candPage = 0;
@@ -407,14 +597,15 @@ static bool hasExternalKeyboardNow(void) {
             [self refreshCandidates];
             return;
         case 6:
+            // Never let user accidentally dismiss the only password keyboard while locked without physical keyboard.
+            if (_inLockSpace && !hasExternalKeyboardNow()) return;
             [self showPanel:NO];
             return;
         default: break;
     }
 
-    // Active Pinyin composition intercepts a-z, 1-6, Backspace, Space, Enter when no Cmd/Ctrl/Opt held.
     const bool noCmdMods = (!self.ctrlOn && !self.optOn && !self.cmdOn);
-    if (self.cnMode && noCmdMods) {
+    if (!_inLockSpace && self.cnMode && noCmdMods) {
         if (s.special == 8 && !_preedit.empty()) {
             _preedit.pop_back();
             _candPage = 0;
@@ -455,9 +646,8 @@ static bool hasExternalKeyboardNow(void) {
     if (self.optOn) flags |= kCGEventFlagMaskAlternate;
     if (self.cmdOn) flags |= kCGEventFlagMaskCommand;
 
-    sendKeyCode(s.keyCode, flags);
+    sendKeyCode(s.keyCode, flags, _inLockSpace);
 
-    // Sticky one-shot modifiers release cleanly after emitting the combo.
     if (self.shiftOn || self.ctrlOn || self.optOn || self.cmdOn) {
         self.shiftOn = self.ctrlOn = self.optOn = self.cmdOn = NO;
         [self refreshKeyLabels];
@@ -470,9 +660,12 @@ static bool hasExternalKeyboardNow(void) {
     CGFloat wantW = MIN(MAX(scr.visibleFrame.size.width - 24.0, 560.0), 880.0);
     if (!self.panel || fabs(wantW - _builtWidth) > 4.0) {
         BOOL wasVis = self.panel.isVisible;
+        BOOL wasLock = _inLockSpace;
+        [self attachPanelToLockSpace:NO];
         [self.panel orderOut:nil];
         self.panel = nil;
         [self buildPanel];
+        if (wasLock) [self attachPanelToLockSpace:YES];
         if (wasVis) [self showPanel:YES];
     }
 }
@@ -483,10 +676,19 @@ static bool hasExternalKeyboardNow(void) {
     if (show) {
         NSScreen *scr = [NSScreen mainScreen];
         if (scr) {
-            NSRect vf = scr.visibleFrame;
+            NSRect vf = _inLockSpace ? scr.frame : scr.visibleFrame;
             NSRect f = self.panel.frame;
             f.origin.x = vf.origin.x + (vf.size.width - f.size.width) * 0.5;
-            f.origin.y = vf.origin.y + 12.0;
+            if (_inLockSpace) {
+                // Position cleanly between Lock Screen Enter Password (~y=80..200) and Clock (~y=580..720).
+                CGFloat lockY = MAX(225.0, vf.size.height * 0.28);
+                if (lockY + f.size.height > vf.size.height - 200.0) {
+                    lockY = MAX(210.0, vf.size.height - 200.0 - f.size.height);
+                }
+                f.origin.y = vf.origin.y + lockY;
+            } else {
+                f.origin.y = vf.origin.y + 12.0;
+            }
             [self.panel setFrame:f display:YES];
         }
         if (self.fxView) {
@@ -498,6 +700,9 @@ static bool hasExternalKeyboardNow(void) {
         [self refreshKeyLabels];
         [self refreshCandidates];
         [self.panel orderFrontRegardless];
+        if (_inLockSpace) {
+            [self attachPanelToLockSpace:YES];
+        }
     } else {
         _preedit.clear();
         if (self.fxView) self.fxView.state = NSVisualEffectStateInactive;
@@ -505,30 +710,98 @@ static bool hasExternalKeyboardNow(void) {
     }
 }
 
-static void onHidDeviceAttached(void *refcon, io_iterator_t iter) {
+- (void)reconcileLockScreenKeyboard:(bool)locked trigger:(const char *)trigger {
+    _screenLockedKnown = locked;
+    const bool extKbd = hasExternalKeyboardNow();
+    const bool uaOn = gLegacyUa.ready ? (gLegacyUa.isEnabled() != false) : false;
+    const Tb321fuLockKbdDecision d = tb_lock_kbd_evaluate(&_lockPolicy, locked, extKbd, uaOn);
+
+    if (d.disable_legacy_ua && gLegacyUa.ready) {
+        gLegacyUa.setEnabled(false, false, true, true);
+    }
+    if (d.leave_lock_space) {
+        [self attachPanelToLockSpace:NO];
+    }
+    if (d.hide_liquid_panel && self.panel.isVisible) {
+        [self showPanel:NO];
+    }
+    if (d.enter_lock_space) {
+        self.cnMode = NO;
+        _preedit.clear();
+        [self attachPanelToLockSpace:YES];
+    }
+    if (d.show_liquid_panel) {
+        [self showPanel:YES];
+        os_log(OS_LOG_DEFAULT, "tb321fu-liquidkbd: lock space SHOW (trigger=%{public}s reason=%{public}s space=%llu)",
+               trigger, d.reason, (unsigned long long)gSls.lockSpace);
+    } else if (d.leave_lock_space) {
+        os_log(OS_LOG_DEFAULT, "tb321fu-liquidkbd: lock space LEAVE (trigger=%{public}s reason=%{public}s)",
+               trigger, d.reason);
+    }
+}
+
+static void onHidDeviceChanged(void *refcon, io_iterator_t iter) {
     io_service_t svc = 0;
     while ((svc = IOIteratorNext(iter)) != 0) IOObjectRelease(svc);
     TbLiquidKeyboardApp *app = (__bridge TbLiquidKeyboardApp *)refcon;
-    if (app && app.panel.isVisible && hasExternalKeyboardNow()) {
-        [app showPanel:NO];
-    }
+    if (!app) return;
+    const bool locked = app->_screenLockedKnown || isScreenLockedOrLoginWindowNow();
+    [app reconcileLockScreenKeyboard:locked trigger:"hid-change"];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    tb_lock_kbd_init(&_lockPolicy);
+    (void)loadLegacyUaBridge();
+    (void)loadSkyLightBridge();
+    (void)loadHidDispatchBridge();
     [self buildPanel];
 
-    // Live IOKit HID watch: auto-hide virtual keyboard whenever a physical USB/BT keyboard attaches.
     _hidPort = IONotificationPortCreate(kIOMainPortDefault);
     if (_hidPort) {
         IONotificationPortSetDispatchQueue(_hidPort, dispatch_get_main_queue());
+        CFMutableDictionaryRef termMatch = IOServiceMatching("IOHIDDevice");
+        if (termMatch && IOServiceAddMatchingNotification(_hidPort, kIOTerminatedNotification, termMatch,
+                                                          onHidDeviceChanged, (__bridge void *)self, &_hidTermIter) == KERN_SUCCESS) {
+            io_service_t svc = 0;
+            while ((svc = IOIteratorNext(_hidTermIter)) != 0) IOObjectRelease(svc);
+        }
         CFMutableDictionaryRef match = IOServiceMatching("IOHIDDevice");
         if (match && IOServiceAddMatchingNotification(_hidPort, kIOFirstMatchNotification, match,
-                                                      onHidDeviceAttached, (__bridge void *)self, &_hidIter) == KERN_SUCCESS) {
+                                                      onHidDeviceChanged, (__bridge void *)self, &_hidIter) == KERN_SUCCESS) {
             io_service_t svc = 0;
             while ((svc = IOIteratorNext(_hidIter)) != 0) IOObjectRelease(svc);
         }
     }
+
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    [dnc addObserverForName:@"com.apple.screenIsLocked" object:nil queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(NSNotification *n) {
+        (void)n;
+        [self reconcileLockScreenKeyboard:true trigger:"screenIsLocked"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (self->_screenLockedKnown || isScreenLockedOrLoginWindowNow()) {
+                [self reconcileLockScreenKeyboard:true trigger:"screenIsLocked-recheck"];
+            }
+        });
+    }];
+    [dnc addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(NSNotification *n) {
+        (void)n;
+        [self reconcileLockScreenKeyboard:false trigger:"screenIsUnlocked"];
+    }];
+
+    NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wnc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(NSNotification *n) {
+        (void)n;
+        [self reconcileLockScreenKeyboard:isScreenLockedOrLoginWindowNow() trigger:"screensDidWake"];
+    }];
+    [wnc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(NSNotification *n) {
+        (void)n;
+        [self reconcileLockScreenKeyboard:isScreenLockedOrLoginWindowNow() trigger:"workspaceDidWake"];
+    }];
 
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
                                                       object:nil
@@ -541,16 +814,27 @@ static void onHidDeviceAttached(void *refcon, io_iterator_t iter) {
     int t1 = 0, t2 = 0, t3 = 0;
     notify_register_dispatch(kNotifyToggle.UTF8String, &t1, dispatch_get_main_queue(), ^(int t) {
         (void)t;
+        if (self->_screenLockedKnown || isScreenLockedOrLoginWindowNow()) {
+            [self reconcileLockScreenKeyboard:true trigger:"toggle-while-locked"];
+            return;
+        }
         [self showPanel:!self.panel.isVisible];
     });
     notify_register_dispatch(kNotifyShow.UTF8String, &t2, dispatch_get_main_queue(), ^(int t) {
         (void)t;
+        if (self->_screenLockedKnown || isScreenLockedOrLoginWindowNow()) {
+            [self reconcileLockScreenKeyboard:true trigger:"show-while-locked"];
+            return;
+        }
         if (!hasExternalKeyboardNow()) [self showPanel:YES];
     });
     notify_register_dispatch(kNotifyHide.UTF8String, &t3, dispatch_get_main_queue(), ^(int t) {
         (void)t;
+        if (self->_inLockSpace && !hasExternalKeyboardNow()) return;
         [self showPanel:NO];
     });
+
+    [self reconcileLockScreenKeyboard:isScreenLockedOrLoginWindowNow() trigger:"startup"];
 }
 
 @end
@@ -564,9 +848,16 @@ int main(int argc, const char **argv) {
             if (!strcmp(argv[1], "--probe")) {
                 tb321fupinyin::PinyinEngine eng;
                 auto v = eng.query("nihao");
-                printf("liquidkbd_ready=1 post_event=%d ext_kbd=%d pinyin_sample=%s\n",
+                const bool uaReady = loadLegacyUaBridge();
+                const bool slsReady = loadSkyLightBridge();
+                const bool hidReady = loadHidDispatchBridge();
+                printf("liquidkbd_ready=1 post_event=%d ext_kbd=%d sls_ready=%d hid_dispatch=%d ua_on=%d screen_locked=%d pinyin_sample=%s\n",
                        CGPreflightPostEventAccess() ? 1 : 0,
                        hasExternalKeyboardNow() ? 1 : 0,
+                       slsReady ? 1 : 0,
+                       hidReady ? 1 : 0,
+                       (uaReady && gLegacyUa.isEnabled()) ? 1 : 0,
+                       isScreenLockedOrLoginWindowNow() ? 1 : 0,
                        v.empty() ? "-" : v[0].c_str());
                 return 0;
             }

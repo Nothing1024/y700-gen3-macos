@@ -202,7 +202,16 @@ fi
     }
     [ -f "$ss.plist" ] && /bin/chmod 644 "$ss.plist" 2>/dev/null || true
 
-    # 4. One-time Wave 2 migration: remove legacy pre-Wave-2 org.tb321fu.osk.plist left on persistent
+    # 4. Keep legacy Assistive Control disabled on LoginWindow too now that org.tb321fu.liquidkbd
+    #    runs natively in both Aqua and LoginWindow via SkyLight Lock-Screen Space (level 500).
+    lw=/Library/Preferences/com.apple.loginwindow
+    /usr/bin/defaults read "$lw" accessibilitySettings 2>/dev/null | /usr/bin/grep -q 'virtualKeyboardOnOff = 1;' && {
+        /usr/bin/defaults write "$lw" accessibilitySettings -dict virtualKeyboardOnOff -bool false AssistiveControlType -int 0 &&
+            say "disabled legacy LoginWindow Assistive Control in favor of Liquid Glass keyboard"
+    }
+    [ -f "$lw.plist" ] && /bin/chmod 644 "$lw.plist" 2>/dev/null || true
+
+    # 5. One-time Wave 2 migration: remove legacy pre-Wave-2 org.tb321fu.osk.plist left on persistent
     #    Data partitions so Apple's black Accessibility Keyboard (Assistive Control) does not launch
     #    on top of Wave 2's Liquid Glass Pinyin keyboard (org.tb321fu.liquidkbd).
     if [ ! -f "$dir/migrated-liquidkbd" ] && [ -f /Library/LaunchAgents/org.tb321fu.liquidkbd.plist ]; then

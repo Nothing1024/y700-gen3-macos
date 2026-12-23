@@ -12,6 +12,7 @@
 	<key>LimitLoadToSessionType</key>
 	<array>
 		<string>Aqua</string>
+		<string>LoginWindow</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

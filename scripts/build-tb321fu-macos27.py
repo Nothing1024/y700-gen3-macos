@@ -1372,16 +1372,23 @@ bt_objects = [
 print(f'PASS: Bluetooth: {len(bt_objects)} objects compiled')
 
 # ---------------------------------------------------------------------------
-# 10. Track D3 & D4: ADSP + Audio (2xAW88461 + AudioReach + ShengAudioService) + Battery
+# 10. Track D3 & D4: ADSP + Sensors/ALS/FastRPC + Audio (2xAW88461 + AudioReach) + Battery
 # ---------------------------------------------------------------------------
 ADSP_OUT = ROOT / 'build/tb321fu-adsp-audio'
 ADSP_OUT.mkdir(parents=True, exist_ok=True)
+SENSOR_REG_DIR = DEVICE / '.cache/tb321fu-sensor-reg'
+SENSOR_REG_H = SENSOR_REG_DIR / 'Tb321fuSensorsRegistryData.h'
+stage_sensor_script = DEVICE / 'scripts/stage-tb321fu-sensor-reg.py'
+if stage_sensor_script.is_file():
+    run([sys.executable, str(stage_sensor_script), '--out', str(SENSOR_REG_H)])
+require(SENSOR_REG_H.is_file(), f'missing staged sensor registry header at {SENSOR_REG_H}')
+
 fw_reader_obj = compile_c(KITS / 'Tb321fuFwReader.c', ADSP_OUT / 'Tb321fuFwReader.o',
                           record=BSD_RECORD, extra=('-Os',))
 adsp_c_inc = ('-Os', '-Wno-error', '-I', str(SHENG_PACKAGE), '-I', str(KITS), '-I', str(CAIHONG_ROOT / 'package'))
 adsp_c_objs = [
     compile_c(SHENG_PACKAGE / name, ADSP_OUT / f'{Path(name).stem}.o', record=C_RECORD, extra=adsp_c_inc)
-    for name in ('QcomQmp.c', 'QcomGlink.c', 'QcomQrtr.c', 'QcomSmem.c', 'QcomSmp2p.c', 'ShengGpr.c', 'ShengQrtr.c')
+    for name in ('QcomQmp.c', 'QcomGlink.c', 'QcomSmem.c', 'QcomSmp2p.c', 'ShengGpr.c')
 ]
 pad_ar_c = ADSP_OUT / 'PadAudioReach.c'
 pad_ar_c.write_text(
@@ -1394,6 +1401,10 @@ adsp_c_objs.append(compile_c(KITS / 'Tb321fuAw88461.c', ADSP_OUT / 'Tb321fuAw884
 
 adsp_obj = compile_cpp(KITS / 'Tb321fuAdsp.cpp', ADSP_OUT / 'Tb321fuAdsp.o',
                        extra=('-Os', '-I', str(KITS), '-I', str(SHENG_PACKAGE)))
+fastrpc_obj = compile_cpp(KITS / 'Tb321fuFastRpc.cpp', ADSP_OUT / 'Tb321fuFastRpc.o',
+                          extra=('-Os', '-I', str(KITS), '-I', str(SHENG_PACKAGE), '-I', str(SENSOR_REG_DIR)))
+sensors_obj = compile_cpp(KITS / 'Tb321fuSensors.cpp', ADSP_OUT / 'Tb321fuSensors.o',
+                          extra=('-Os', '-I', str(KITS), '-I', str(SHENG_PACKAGE)))
 audio_obj = compile_cpp(KITS / 'Tb321fuAudio.cpp', ADSP_OUT / 'Tb321fuAudio.o',
                         extra=('-Os', '-I', str(KITS), '-I', str(SHENG_PACKAGE), '-I', str(GENI_DIR),
                                '-I', str(CAIHONG_ROOT / 'package')))
@@ -1404,8 +1415,8 @@ audio_svc_late = late_object(audio_svc_raw, '__GLOBAL__sub_I_ShengAudioService.c
 batt_raw = compile_cpp(KITS / 'Tb321fuBattery.cpp', ADSP_OUT / 'Tb321fuBattery.o',
                        extra=('-Os', '-I', str(KITS), '-I', str(SHENG_PACKAGE)))
 batt_late = late_object(batt_raw, '__GLOBAL__sub_I_Tb321fuBattery.cpp', ADSP_OUT / 'Tb321fuBattery.late.o')
-adsp_audio_batt_objects = [fw_reader_obj] + adsp_c_objs + [adsp_obj, audio_obj, audio_svc_late, batt_late]
-print(f'PASS: ADSP/Audio/Battery: {len(adsp_audio_batt_objects)} objects compiled')
+adsp_audio_batt_objects = [fw_reader_obj] + adsp_c_objs + [adsp_obj, fastrpc_obj, sensors_obj, audio_obj, audio_svc_late, batt_late]
+print(f'PASS: ADSP/Sensors/Audio/Battery: {len(adsp_audio_batt_objects)} objects compiled')
 
 stage_archive = STAGE / 'libTb321fuStage3B.a'
 stage_archive.unlink(missing_ok=True)
@@ -1451,6 +1462,8 @@ source_paths = display_sources + [
     KITS / 'Tb321fuIspCore.h', cam_probe_src,
     geni_spi_src, nvt_proto_src, touch_src, buttons_src, usb_src,
     KITS / 'Tb321fuBacklight.cpp', GENI_DIR / 'GeniI2c.c', GENI_DIR / 'GeniI2c.h',
+    KITS / 'Tb321fuAlsHid.inc', KITS / 'Tb321fuFastRpc.cpp', KITS / 'Tb321fuSensors.cpp',
+    KITS / 'Tb321fuSensorsProto.h',
 ]
 source_paths += sorted(hid_include.rglob('*.h'))
 source_paths = sorted({p for p in source_paths if Path(p).is_file()})

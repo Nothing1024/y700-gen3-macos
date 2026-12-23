@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Remaining board hooks required by the shared arm64e kernel closure on macOS 27.3.
-// Real Novatek NT36523N touch and SPMI/PDC hardware buttons are provided by
-// Tb321fuTouchProbe.cpp and Tb321fuButtons.cpp.
+// Real Novatek NT36523N touch, SPMI/PDC hardware buttons, and ADSP SEE sensors
+// are provided by Tb321fuTouchProbe.cpp, Tb321fuButtons.cpp, and Tb321fuSensors.cpp.
 #include <stdint.h>
 #include <IOKit/IOLib.h>
 #include <mach/boolean.h>
 
 extern "C" {
-
-int nt01_sensor_snapshot(unsigned index, unsigned *generation, uint32_t values[3], uint64_t *ticks)
-{
-	(void)index;
-	(void)generation;
-	if (values != nullptr) {
-		values[0] = values[1] = values[2] = 0;
-	}
-	if (ticks != nullptr) {
-		*ticks = 0;
-	}
-	return 0;
-}
 
 // ArmCpu.cpp (board startup patch) reports the local CNTKCTL snapshot and
 // processor_start result through these two side-effect-free observers.

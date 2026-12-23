@@ -19,6 +19,7 @@ extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_buttons_allocate(void);
 extern "C" IOService *tb321fu_touch_screen_start(IOService *provider) __attribute__((weak_import));
 extern "C" IOService *tb321fu_touch_pointer_start(IOService *provider) __attribute__((weak_import));
+extern "C" void tb321fu_als_start(IOService *provider) __attribute__((weak_import));
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -237,6 +238,7 @@ void native_hid_input_probe(void) {
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
                     if(started) {
+                        if (&tb321fu_als_start) tb321fu_als_start(resource);
                         if (useNativeScreen) {
                             (void)tb321fu_touch_screen_start(resource);
                         } else {

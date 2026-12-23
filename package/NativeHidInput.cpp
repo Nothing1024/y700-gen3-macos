@@ -1688,4 +1688,6 @@ extern "C" void tb321fu_touch_pointer_frame(unsigned count, const int *ids, cons
         (void)sendRep(1u, nx, ny, 0, 0);
     }
 }
+
+#include "Tb321fuAlsHid.inc"
 #endif

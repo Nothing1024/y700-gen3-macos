@@ -43,8 +43,8 @@
 |---|---|---|
 | **CPU / SMP / PAC** | 已完成 | 8 核全部上线，8 核 EL1 `FEAT_PAuth`（五组密钥 + `PACIA`/`AUTIA`）验证通过；EPSS 分簇调频、L3/DDR 调频、AOSS QMP 空闲睡眠、WFI 跳过冗余缓存刷写 |
 | **GPU / Metal (`NativeMetal V2`)** | 已完成 | Adreno 750v2 GMU + HWSCHED + **原生 `UniXNU/NativeMetal V2`（`NativeAdrenoMetal.bundle`，零 Vulkan/Turnip，153 条 A750v2 预编译着色器 + `ci-mps=0` 钩子）**；4 档动态 DCVS（`231/629/720/903 MHz`）+ LLCC + GX 0 V IFPC + 12 档 ACD；实测 `compute_abs_err=0`、零超时 |
-| **显示 / 120 Hz / 护眼 / 旋转** | 已完成 | `1600×2560 @ 120 Hz` DPU SMMU CB3 直出、VBlank IRQ 动态门控（空载 `-98%`）、**DPU 10.0 DSPP PCC 硬件护眼色温（`kern.tb321fu.nightshift`）**、KTZ8866 亮度调节、Display P3 持久化、HiDPI 覆盖、**6 轴 IMU 四向自动旋屏（`tb321fu-rotated`）**、去除 `Mac17,11` 刘海裁切 |
-| **触控 / 键盘 / 锁屏 / 工具集** | 已完成 | Novatek NT36523N 分段 SPI-DMA 触控 + **11 项原生触控板手势引擎**、**液态玻璃拼音软键盘（`tb321fu-liquidkbd`，含玻璃/轻量切换）**、原生 PIN/九宫格锁屏底座（`tb321fu-unlockd`）、IPA Catalyst 转换器、游戏模式、状态栏控制中心（`Tb321fuStatus.app`） |
+| **显示 / 120 Hz / 护眼 / 旋转 / 自动亮度** | 已完成 | `1600×2560 @ 120 Hz` DPU SMMU CB3 直出、VBlank IRQ 动态门控（空载 `-98%`）、**DPU 10.0 DSPP PCC 硬件护眼色温（`kern.tb321fu.nightshift`）**、KTZ8866 亮化背光曲线（`LmidProduct=280`，默认初始亮度 `1380/2047`）、**Sensortek `stk3a5x` 环境光传感器驱动原生 `AppleHIDALSService` / `corebrightnessd` 自动亮度（实机已验证）**、Display P3 持久化、HiDPI 覆盖、**ADSP FastRPC/QRTR SEE 6 轴 IMU（`lsm6dso`/`icm4x6xx`）+ 磁力计 + 霍尔传感器与四向自动旋屏（`tb321fu-rotated`）**、去除 `Mac17,11` 刘海裁切 |
+| **触控 / 键盘 / 锁屏 / 工具集** | 已完成（锁屏键入待验） | Novatek NT36523N 分段 SPI-DMA 触控 + **11 项原生触控板手势引擎**、**液态玻璃拼音软键盘（`tb321fu-liquidkbd`，含玻璃/轻量切换，并新增 SkyLight `SLSSpace(500)` + HID 派发锁屏/LoginWindow 支持，已通过编译打包与单测、待下轮实机验证键入）**、原生 PIN/九宫格锁屏底座（`tb321fu-unlockd`）、IPA Catalyst 转换器、游戏模式、状态栏控制中心（`Tb321fuStatus.app`） |
 | **存储 / 双系统 / 持久化 / 安全门禁** | 已完成 | `VerifiedRoot` 三窗口 + 持久化 APFS `Data`（默认 `13 GiB`，**实机已验证 150 GiB `sda17` / `130 GiB` APFS Data**）+ 加密 Swap；`ShengUfs` 动态硬锁 `sda17`（32–150 GiB）；**单分区 `boot_<slot>` 真·脱线双系统引导器（`tb321fu-dualboot`，3 秒可视化菜单 + SPMI 物理键 + LZ4/CRC32 原厂安卓内核 + AVB 1.0 签名）**；无电脑看门狗 `tb321fu-bootguard`、默认关闭且令牌鉴权的 `tb321fu-diagd` |
 | **Wi-Fi 7 (WCN7850)** | 已完成 | `Ath12kWifi` + 4K 签名 `unixnu-wpa_supplicant` + `tb321fu-airportd-kick`；实测 5 GHz 650–866 Mbps；支持可选 5 GHz 信道级漫游 / 802.11 PS 及被动 AWDL 底座（默认零干扰关闭） |
 | **蓝牙 (WCN7850)** | 已完成 | 原生未修改 `bluetoothd` 常驻（`State: On` / `BCM_4388C2`）、BLE GATT MTU 512、HCI TX-Guard 与 LE/SCO 协议加固 |
@@ -223,6 +223,10 @@ python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5
 
 ## 已知问题与后续计划
 
+- **Wave 6 — 原生 ALS 自动亮度、更亮默认背光曲线与锁屏软键盘（2026-12-23）**：
+  - **真机已验证**：KTZ8866 背光感知中点 `LmidProduct` 提升至 `280`、开机默认亮度 `1380/2047`（支持 `bl-init-lvl=`）并发布 `"brightness-nits"`；通过内核态 ADSP FastRPC (`Tb321fuFastRpc.cpp` + Apps SMMU `compute-cb@4`) + QRTR SEE (`Tb321fuSensors.cpp`) + 虚拟 HID ALS (`Tb321fuAlsHid.inc`) 打通 **Sensortek `stk3a5x` 原生环境光自动亮度**（`AppleUSBALSService` → `corebrightnessd` 实测联动调光）以及 `lsm6dso`/`icm4x6xx` 6 轴 IMU、`mmc56x3x`/`qmc630x` 磁力计与 `bu52053nvx` 霍尔传感器（14 份原厂传感器 JSON 仅通过 `scripts/stage-tb321fu-sensor-reg.py` 本地暂存于 `.cache/`，零专有配置入库）
+  - **已构建与单测通过（待下轮实机验证）**：`tb321fu-liquidkbd` 原生锁屏 / LoginWindow 支持（SkyLight `SLSSpaceSetAbsoluteLevel(500)` 浮层 + `IOHIDEventSystemClientDispatchEvent` 键码派发与 5 项 Owner TrustCache 权限；Space 500 锁屏层级定位已实机确认，完整锁屏键入待下轮实机验收后再更新持久化 `boot_b` 镜像）
+  - 28/28 宿主机 ASan+UBSan 与单元测试通过
 - **Wave 0 → Wave 5 + 150 GiB 扩容 + 单分区 `boot_b` 真·脱线双系统实机验收里程碑（2026-12-23）**：
   - 默认图形栈切换为 **`UniXNU/NativeMetal V2`**（零 Vulkan/Turnip，153 条预编译着色器 + `ci-mps=0` 钩子 + 4 档 GPU DCVS `231/629/720/903 MHz`），消除 Safari 闪屏
   - 全量落地 Wave 0–5 生态与硬件能力：13 项 XNU 12377 稳定补丁、`tb321fu-bootguard`、`driver_obj_audit`（166 目标 0 错）、11 手势触控、液态玻璃拼音键盘、原生锁屏底座、PMK8550 RO RTC、80% 充电保护、DPU 10.0 PCC 护眼色温、Dual-C 并发仲裁与 DP 热拔出防护、IMU 自动旋屏、`--preserve-data` 无损升级与 `26C62` 就绪清单

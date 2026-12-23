@@ -28,8 +28,9 @@ volatile uint32_t tb321fu_bl_writes_live = 0;
 
 namespace {
 constexpr uint32_t kMinNits = 2u;
-constexpr uint32_t kMidNits = 140u;
+constexpr uint32_t kMidNits = 280u;
 constexpr uint32_t kMaxNits = 500u;
+constexpr uint32_t kDefaultInitLevel = 1380u; // ~67% KTZ8866 linear (~337 nits); bl-init-lvl=0 keeps ABL
 
 struct Window {
     OSSharedPtr<IOMemoryMap> mapping;
@@ -218,17 +219,21 @@ public:
         OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32);
         OSNumber *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
         OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / TB_BL_MAX, 32);
+        const uint32_t curNits16 = static_cast<uint32_t>((static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16)) / TB_BL_MAX);
+        OSNumber *nitsProp = OSNumber::withNumber(curNits16, 32);
         bool ok = brightness && milliNits && params && minimum && maximum && current &&
-                  minMilli && maxMilli && curMilli &&
+                  minMilli && maxMilli && curMilli && nitsProp &&
                   brightness->setObject("min", minimum) && brightness->setObject("max", maximum) &&
                   brightness->setObject("value", current) &&
                   milliNits->setObject("min", minMilli) && milliNits->setObject("max", maxMilli) &&
                   milliNits->setObject("value", curMilli) &&
                   params->setObject("brightness", brightness) &&
                   params->setObject("BrightnessMilliNits", milliNits) &&
+                  setProperty("brightness-nits", nitsProp) &&
                   setProperty("IODisplayParameters", params);
         OSSafeReleaseNULL(minimum); OSSafeReleaseNULL(maximum); OSSafeReleaseNULL(current);
         OSSafeReleaseNULL(minMilli); OSSafeReleaseNULL(maxMilli); OSSafeReleaseNULL(curMilli);
+        OSSafeReleaseNULL(nitsProp);
         OSSafeReleaseNULL(brightness); OSSafeReleaseNULL(milliNits); OSSafeReleaseNULL(params);
         return ok;
     }
@@ -322,6 +327,16 @@ static void serveDisplay(IOService *provider, Engine &engine) {
         return;
     }
     unsigned shown = stats.level;
+    uint32_t initLvl = kDefaultInitLevel;
+    PE_parse_boot_argn("bl-init-lvl", &initLvl, sizeof(initLvl));
+    if (initLvl > 0u) {
+        const unsigned goalInit = tb_bl_clamp(static_cast<int32_t>(initLvl));
+        if (shown < goalInit && tb_bl_set(&engine.bus, goalInit) == 0) {
+            shown = goalInit;
+            __atomic_add_fetch(&ui.applied, 1u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&tb321fu_bl_writes_live, 1u, __ATOMIC_RELAXED);
+        }
+    }
     __atomic_store_n(&ui.shown, shown, __ATOMIC_RELEASE);
     __atomic_store_n(&tb321fu_bl_shown_live, shown, __ATOMIC_RELEASE);
     if (!display->activate(provider, shown)) {

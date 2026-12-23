@@ -380,9 +380,13 @@ def build_liquid_keyboard() -> None:
     src = TOOLS / "tb321fu-osk/Tb321fuLiquidKeyboard.mm"
     out = STAGE / "bin/tb321fu-liquidkbd"
     out.parent.mkdir(parents=True, exist_ok=True)
-    ent = STAGE / ".postevent-entitlements.plist"
+    ent = STAGE / ".liquidkbd-entitlements.plist"
     ent.write_bytes(plistlib.dumps({
         "com.apple.private.tcc.allow": ["kTCCServicePostEvent"],
+        "com.apple.private.SkyLight.accessibility.ui": True,
+        "com.apple.private.accessibility.secureTap": True,
+        "com.apple.private.hid.client.event-dispatch": True,
+        "com.apple.private.accessibility.visuals": True,
     }, fmt=plistlib.FMT_XML))
     run([
         CLANGXX, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,

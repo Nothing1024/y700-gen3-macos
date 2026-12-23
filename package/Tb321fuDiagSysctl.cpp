@@ -37,6 +37,8 @@ unsigned tb321fu_wifi_power_report(char *out, size_t size) __attribute__((weak_i
 unsigned opd2404_wifi_sysctl_report(char *out, size_t size) __attribute__((weak_import));
 unsigned tb321fu_bluetooth_report(char *out, size_t size) __attribute__((weak_import));
 unsigned tb321fu_adsp_report(char *out, size_t size) __attribute__((weak_import));
+unsigned tb321fu_sensors_report(char *out, size_t size) __attribute__((weak_import));
+int32_t tb321fu_sensors_get_lux_mlux(void) __attribute__((weak_import));
 unsigned tb321fu_audio_report(char *out, size_t size) __attribute__((weak_import));
 unsigned tb321fu_battery_perf_report(char *out, size_t size) __attribute__((weak_import));
 int tb321fu_battery_set_charge_limit(uint32_t pct) __attribute__((weak_import));
@@ -179,7 +181,7 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	    "\"autoreset_elapsed_sec\":%u,"
 	    "\"last_control\":\"%s\","
 	    "\"display\":{\"stage\":%u,\"frames\":%u,\"transfers\":%u,\"swaps_accepted\":%u,\"swaps_rejected\":%u},"
-	    "\"backlight\":{\"stage\":%d,\"shown\":%u,\"writes\":%u},"
+	    "\"backlight\":{\"stage\":%d,\"shown\":%u,\"writes\":%u,\"als_mlux\":%d},"
 	    "\"touch\":{\"stage\":%u,\"error\":%d,\"frames\":%u,\"hid_reports\":%u,\"irqs\":%u},"
 	    "\"touch_screen\":{\"ready\":%u,\"uuid_on_svc\":%u,\"reports\":%u,\"downs\":%u,\"ups\":%u,\"cancels\":%u,\"max_fingers\":%u,\"errors\":%u},"
 	    "\"pointer\":{\"ready\":%u,\"downs\":%u,\"ups\":%u,\"scrolls\":%u,\"rclicks\":%u,\"errors\":%u},"
@@ -206,6 +208,7 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	    opt_i32(&tb321fu_bl_stage_live),
 	    opt_u32(&tb321fu_bl_shown_live),
 	    opt_u32(&tb321fu_bl_writes_live),
+	    (&tb321fu_sensors_get_lux_mlux) ? tb321fu_sensors_get_lux_mlux() : -1,
 	    opt_u32(&native_touch_stage_done),
 	    opt_int(&native_touch_error),
 	    opt_u32(&native_touch_frames),
@@ -279,6 +282,7 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 	if (&opd2404_wifi_sysctl_report && used + 128 < sizeof(buf)) used += opd2404_wifi_sysctl_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_bluetooth_report && used + 128 < sizeof(buf)) used += tb321fu_bluetooth_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_adsp_report && used + 128 < sizeof(buf)) used += tb321fu_adsp_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_sensors_report && used + 128 < sizeof(buf)) used += tb321fu_sensors_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_audio_report && used + 128 < sizeof(buf)) used += tb321fu_audio_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_battery_perf_report && used + 128 < sizeof(buf)) used += tb321fu_battery_perf_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_rtc_perf_report && used + 128 < sizeof(buf)) used += tb321fu_rtc_perf_report(buf + used, sizeof(buf) - used);
