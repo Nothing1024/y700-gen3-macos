@@ -4,7 +4,7 @@
 
 > [!WARNING]
 > **高风险实验性项目，风险自负（No Warranty）**
-> - 本项目支持 **纯内存零写盘启动（`fastboot boot`）** 与 **基于活动槽 `recovery_<slot>` 的脱线免电脑双系统持久化**（默认零改动原厂 `boot_<slot>` 与 Android `sda16`）。动手前请务必阅读 **[持久化刷入、双系统切换与无损升级指南](docs/INSTALL_AND_PERSISTENCE.md)** 并提前备份全盘 GPT、身份分区及原厂引导分区。
+> - 本项目当前推荐 **纯内存零写盘启动（`fastboot boot`）**（0 字节改动原厂 `boot_<slot>` / `recovery_<slot>` 与 Android `sda16`，配合独立 `sda17` 持久化 APFS Data 卷）。实机已证实 TB321FU 的 `recovery_<slot>` 遵循 GKI Boot v4 纯 ramdisk 规范、不可直刷独立 BootShim 镜像。动手前请务必阅读 **[持久化刷入、双系统与扩容指南](docs/INSTALL_AND_PERSISTENCE.md)** 并提前备份全盘 GPT、身份分区及原厂引导分区。
 > - 本仓库 **不包含** 任何 Qualcomm / Lenovo 专有固件二进制（`.bin` / `.mbn` / `.fw` / `.tlv` / `FirmwareBytes.inc` / `Nt01ZapImage.h`），也 **不包含** 任何 Apple macOS IPSW 镜像。用户须从自有设备合法提取固件（参见 [`proprietary-files.txt`](proprietary-files.txt)）。
 
 **核心文档**：[持久化刷入与双系统教程](docs/INSTALL_AND_PERSISTENCE.md) · [`26C62` 无损升级就绪清单](docs/wave5c-26c62-readiness.md) · [专有固件清单](proprietary-files.txt)
@@ -29,7 +29,7 @@
 | 内存 | 12 GiB 可用高内存窗口（DarwinBoot `owned_memory_size = 0x300000000`） |
 | 屏幕 | 8.8" CSOT NT36523N LCD，`1600×2560` @ `120 Hz`（`Display_Reserved = 0xD5100000`），KTZ8866 背光 |
 | 触控 | Novatek NT36523N SPI 多点触控（`QcomGeniSpi`） |
-| 存储 | UFS 4.0，驱动级硬锁 `LUN0 sda17`（32 GiB `unixnu` 分区，4K LBA `114976512..123365119`），不触碰 Android `sda16` |
+| 存储 | UFS 4.0，驱动级动态硬锁 `LUN0 sda17`（`32–150 GiB` `unixnu` 分区，4K LBA `84043520..114976512` → `123365119`），不触碰 Android `sda16` |
 | 无线 | Qualcomm WCN7850 Wi-Fi 6/7（`Ath12kWifi`）+ Bluetooth（`QcaBluetooth`） |
 | 音频 | Qualcomm AudioReach ADSP + 双 AW882xx 功放 + `ShengAudio.driver` CoreAudio HAL |
 | 视频硬解 | Qualcomm Iris33 VPU（`QcomIris` + `Tb321fuVideoService.bundle`） |
@@ -45,7 +45,7 @@
 | **GPU / Metal (`NativeMetal V2`)** | 已完成 | Adreno 750v2 GMU + HWSCHED + **原生 `UniXNU/NativeMetal V2`（`NativeAdrenoMetal.bundle`，零 Vulkan/Turnip，153 条 A750v2 预编译着色器 + `ci-mps=0` 钩子）**；4 档动态 DCVS（`231/629/720/903 MHz`）+ LLCC + GX 0 V IFPC + 12 档 ACD；实测 `compute_abs_err=0`、零超时 |
 | **显示 / 120 Hz / 护眼 / 旋转** | 已完成 | `1600×2560 @ 120 Hz` DPU SMMU CB3 直出、VBlank IRQ 动态门控（空载 `-98%`）、**DPU 10.0 DSPP PCC 硬件护眼色温（`kern.tb321fu.nightshift`）**、KTZ8866 亮度调节、Display P3 持久化、HiDPI 覆盖、**6 轴 IMU 四向自动旋屏（`tb321fu-rotated`）**、去除 `Mac17,11` 刘海裁切 |
 | **触控 / 键盘 / 锁屏 / 工具集** | 已完成 | Novatek NT36523N 分段 SPI-DMA 触控 + **11 项原生触控板手势引擎**、**液态玻璃拼音软键盘（`tb321fu-liquidkbd`，含玻璃/轻量切换）**、原生 PIN/九宫格锁屏底座（`tb321fu-unlockd`）、IPA Catalyst 转换器、游戏模式、状态栏控制中心（`Tb321fuStatus.app`） |
-| **存储 / 持久化 / 安全门禁** | 已完成 | `VerifiedRoot` 三窗口 + 13 GiB 持久化 APFS `Data` + 加密 Swap + ROSV `/Library/Apple` 自动迁移；`ShengUfs` 硬锁 `sda17` + **默认 `--preserve-data` 12 项护栏无损升级脚本**；无电脑看门狗 `tb321fu-bootguard`、默认关闭且令牌鉴权的 `tb321fu-diagd`、脱敏采集器 `tb321fu-collect-diag` |
+| **存储 / 持久化 / 安全门禁** | 已完成 | `VerifiedRoot` 三窗口 + 持久化 APFS `Data`（默认 `13 GiB`，**实机已验证 150 GiB `sda17` / `130 GiB` APFS Data**）+ 加密 Swap + ROSV `/Library/Apple` 自动迁移；`ShengUfs` 动态硬锁 `sda17`（32–150 GiB）+ **默认 `--preserve-data` 12 项护栏无损升级脚本**；无电脑看门狗 `tb321fu-bootguard`、默认关闭且令牌鉴权的 `tb321fu-diagd`、脱敏采集器 `tb321fu-collect-diag` |
 | **Wi-Fi 7 (WCN7850)** | 已完成 | `Ath12kWifi` + 4K 签名 `unixnu-wpa_supplicant` + `tb321fu-airportd-kick`；实测 5 GHz 650–866 Mbps；支持可选 5 GHz 信道级漫游 / 802.11 PS 及被动 AWDL 底座（默认零干扰关闭） |
 | **蓝牙 (WCN7850)** | 已完成 | 原生未修改 `bluetoothd` 常驻（`State: On` / `BCM_4388C2`）、BLE GATT MTU 512、HCI TX-Guard 与 LE/SCO 协议加固 |
 | **视频硬解 (Iris33)** | 已完成 | H.264（实测 `151 fps`）/ HEVC（实测 `158 fps`）/ VP9 / AV1 硬件解码（`QcomIris` + `Tb321fuVideoService.bundle`）；空闲自动挂起释放 `mmcx`/`mxc`/`MM1` |
@@ -187,9 +187,9 @@ env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi
 env -u SDKROOT python3 tools/tb321fu-diagd/build.py .cache/tb321fu-diagd-stage
 ```
 
-### 4. 写入独立分区、纯内存引导与脱线持久化
+### 4. 写入独立分区、纯内存引导与存储扩容
 
-详细备份、防变砖红线、`recovery_<slot>` 免电脑双系统持久化与可选 `sda17` 扩容步骤请务必阅读 **[docs/INSTALL_AND_PERSISTENCE.md](docs/INSTALL_AND_PERSISTENCE.md)**。
+详细备份、防变砖红线、GKI Boot v4 `recovery_<slot>` 实机限制与已验证的 `sda17` 150 GiB 扩容步骤请务必阅读 **[docs/INSTALL_AND_PERSISTENCE.md](docs/INSTALL_AND_PERSISTENCE.md)**。
 
 1. **写入或无损升级 `sda17` 系统窗口（默认 `--preserve-data`，自带 12 项护栏与 SHA-256 回读）**：
    ```sh
@@ -223,9 +223,10 @@ python3 scripts/tb321fu-diag.py --token-file ../out_images/tb321fu_macos27_wave5
 
 ## 已知问题与后续计划
 
-- **Wave 0 → Wave 5 全栈实机验收里程碑（2026-12-23）**：
+- **Wave 0 → Wave 5 + 150 GiB 扩容全栈实机验收里程碑（2026-12-23）**：
   - 默认图形栈切换为 **`UniXNU/NativeMetal V2`**（零 Vulkan/Turnip，153 条预编译着色器 + `ci-mps=0` 钩子 + 4 档 GPU DCVS `231/629/720/903 MHz`），消除 Safari 闪屏
   - 全量落地 Wave 0–5 生态与硬件能力：13 项 XNU 12377 稳定补丁、`tb321fu-bootguard`、`driver_obj_audit`（166 目标 0 错）、11 手势触控、液态玻璃拼音键盘、原生锁屏底座、PMK8550 RO RTC、80% 充电保护、DPU 10.0 PCC 护眼色温、Dual-C 并发仲裁与 DP 热拔出防护、IMU 自动旋屏、`--preserve-data` 无损升级与 `26C62` 就绪清单
+  - **150 GiB `sda17` / `130 GiB` APFS Data 动态分区硬锁**真机实测通过（`Open::Resumed` 持久续接、`128 GiB` 可用）；实机证伪 GKI Boot v4 `recovery_<slot>` 直刷并沉淀完整回滚与 F2FS 缩容防坑指南
   - 24/24 宿主机 ASan+UBSan 与单元测试通过
 - **已知限制**：
   - 尚未支持原生 16 KiB 页（`R7-16K`）与完整整机深度休眠（S2Idle）

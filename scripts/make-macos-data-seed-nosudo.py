@@ -245,13 +245,14 @@ def add_home_and_ca_prefs(template: Path, mount: Path, name: str) -> None:
         cur = plistlib.loads(gp.read_bytes()) if gp.is_file() else {}
         cur.update(ca_prefs)
         write_file_mode(gp, plistlib.dumps(cur, fmt=plistlib.FMT_BINARY), 0o644)
-    # Seed macOS native Accessibility Keyboard (OSK) settings so AssistiveControl works out of the box.
+    # Keep Apple's legacy black Accessibility Keyboard disabled by default; Wave 2 uses
+    # tb321fu-liquidkbd (Liquid Glass Pinyin OSK).
     ua_path = home / "Library/Preferences/com.apple.universalaccess.plist"
     ua = plistlib.loads(ua_path.read_bytes()) if ua_path.is_file() else {}
     ua.update({
-        "virtualKeyboardOnOff": True,
-        "AssistiveControlType": 2,
-        "virtualKeyboardEnabledByAccessibility": True,
+        "virtualKeyboardOnOff": False,
+        "AssistiveControlType": 0,
+        "virtualKeyboardEnabledByAccessibility": False,
     })
     write_file_mode(ua_path, plistlib.dumps(ua, fmt=plistlib.FMT_BINARY), 0o644)
     # Also create /Users/Shared/tb321fu-diag directory for live diagd snapshots.
@@ -269,8 +270,8 @@ def add_auto_login(mount: Path, name: str, password: str) -> None:
     prefs = plistlib.loads(path.read_bytes()) if path.is_file() else {}
     prefs["autoLoginUser"] = name
     prefs["accessibilitySettings"] = {
-        "virtualKeyboardOnOff": True,
-        "AssistiveControlType": 2,
+        "virtualKeyboardOnOff": False,
+        "AssistiveControlType": 0,
     }
     write_file_mode(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
     write_file_mode(mount / KCPASSWORD, kcpassword_bytes(password), 0o600)
@@ -334,8 +335,8 @@ def main() -> None:
         raise SystemExit(f"OS image not found: {args.os_dmg}")
     if args.output.exists() and not args.force:
         raise SystemExit(f"Output exists (pass --force to overwrite): {args.output}")
-    if not 3 <= args.gib <= 14:
-        raise SystemExit(f"TB321FU 32 GiB sda17 requires --gib in 3..14 (recommended 13), got {args.gib}")
+    if not 3 <= args.gib <= 132:
+        raise SystemExit(f"TB321FU sda17 requires --gib in 3..132 (13 for 32 GiB, 130 for 150 GiB), got {args.gib}")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with os_mount_nosudo(args.os_dmg) as os_root:

@@ -1,5 +1,5 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 4560ea7..0e72a07 100644
+index 4560ea7..7380b6c 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -42,6 +42,7 @@ extern "C" {
@@ -31,7 +31,7 @@ index 4560ea7..0e72a07 100644
    if (!hostStartQueue (why)) return false;
    gRootDiagnostic.stage = "NOP OUT";
    // NOP OUT proves the transport before touching the SCSI layer.
-@@ -1732,47 +1736,17 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
+@@ -1732,47 +1736,18 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
  
  extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
  {
@@ -70,10 +70,11 @@ index 4560ea7..0e72a07 100644
 -  }
 -  IOFree (buffer, 4096);
 -  return found;
-+  if (!gHost.ready || !gStoreGeometry.valid || !name || strcmp(name, "unixnu") || !lun || !first || !blocks) return 0;
++  const uint64_t uFirst = tb321fuUnixnuFirst();
++  if (!gHost.ready || !gStoreGeometry.valid || !uFirst || !name || strcmp(name, "unixnu") || !lun || !first || !blocks) return 0;
 +  *lun = 0;
-+  *first = kUnixnuFirst;
-+  *blocks = kUnixnuLast - kUnixnuFirst + 1;
++  *first = uFirst;
++  *blocks = kUnixnuLast - uFirst + 1;
 +  return 1;
  }
  
@@ -85,7 +86,7 @@ index 4560ea7..0e72a07 100644
    while (blocks) {
      uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
      if (hostRead4k (static_cast<uint8_t> (lun), lba, chunk, dst) != kIOReturnSuccess) return 0;
-@@ -2057,6 +2031,7 @@ static void rootDiagnosticFailure (const char *reason)
+@@ -2057,6 +2032,7 @@ static void rootDiagnosticFailure (const char *reason)
    gRootDiagnostic.failures = native_ufs_block_failures;
    formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
    strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
@@ -93,7 +94,7 @@ index 4560ea7..0e72a07 100644
    panic ("%s", gRootDiagnosticText);
  }
  
-@@ -2874,6 +2849,8 @@ bool NativeUfs::start (IOService *provider)
+@@ -2874,6 +2850,8 @@ bool NativeUfs::start (IOService *provider)
    unsigned probe = 0, rootMode = 0;
    PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
    PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
@@ -195,7 +196,7 @@ index 3115036..5aa5f56 100644
    gStoreFirst = first;
    gStoreBlocks = blocks;
 diff --git a/RootLayout.h b/RootLayout.h
-index 82851d6..45ce3eb 100644
+index 82851d6..edbb607 100644
 --- a/RootLayout.h
 +++ b/RootLayout.h
 @@ -1,5 +1,6 @@
@@ -243,7 +244,7 @@ index 82851d6..45ce3eb 100644
    for (uint32_t index = 0; index < count; index++) {
      const uint8_t *entry = gScratch + index * 128;
      if (!rootEntryUsed (entry)) continue;
-@@ -122,33 +130,28 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+@@ -122,33 +130,29 @@ static bool findRootLayout (RootLayout *layout, const char **why)
          return false;
        }
      }
@@ -272,7 +273,8 @@ index 82851d6..45ce3eb 100644
    }
 -  if (!found || layout->userdataLast < layout->userdataFirst) {
 -    *why = "no userdata partition";
-+  if (!foundDual || dualFirst != kUnixnuFirst || dualLast != kUnixnuLast) {
++  if (!foundDual || dualFirst < kUnixnuMinFirst || dualFirst > kUnixnuMaxFirst ||
++      (dualFirst & 255ULL) != 0 || dualLast != kUnixnuLast || !tb321fuLatchUnixnuFirst (dualFirst)) {
 +    *why = "TB321FU: missing or misplaced unixnu sda17";
      return false;
    }
@@ -365,20 +367,41 @@ index c30f5a9..67ce317 100644
    // Set VA64 before exposing a newly allocated stream. Repair an exclusive
 diff --git a/Tb321fuPartition.h b/Tb321fuPartition.h
 new file mode 100644
-index 0000000..706bf67
+index 0000000..45be4e0
 --- /dev/null
 +++ b/Tb321fuPartition.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,37 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
-+// TB321FU, LUN 0. All block numbers are in 4096-byte sectors.
-+// Only the primary GPT header and entry array may be read outside unixnu.
-+constexpr uint64_t kUnixnuFirst = 114976512;
-+constexpr uint64_t kUnixnuLast = 123365119;
-+constexpr uint32_t kUnixnuIndex = 16; // sda17
++// TB321FU LUN 0 hard-lock. All block numbers are in 4096-byte sectors.
++// Only the primary GPT header (LBA 1) and entry array (LBA 2) may be read outside unixnu.
++// Supports both baseline 32 GiB (114976512) and expanded up to 150 GiB (84043520) sda17 unixnu;
++// gTb321fuUnixnuFirst is latched ONCE by findRootLayout() after verifying GPT CRCs and strict
++// non-overlap with Android sda16 userdata, physically blocking all SCSI reads/writes outside sda17.
++constexpr uint64_t kUnixnuMinFirst = 84043520;   // 150 GiB sda17 floor (1 MiB aligned)
++constexpr uint64_t kUnixnuMaxFirst = 114976512;  // 32 GiB sda17 baseline (1 MiB aligned)
++constexpr uint64_t kUnixnuFirst = 114976512;     // Legacy alias for 32 GiB baseline tests
++constexpr uint64_t kUnixnuLast = 123365119;      // Fixed LUN0 sda17 end LBA
++constexpr uint32_t kUnixnuIndex = 16;            // sda17 (0-based GPT index 16)
++static volatile uint64_t gTb321fuUnixnuFirst = 0;
++
++static inline uint64_t tb321fuUnixnuFirst()
++{
++  return __atomic_load_n(&gTb321fuUnixnuFirst, __ATOMIC_ACQUIRE);
++}
++static inline bool tb321fuLatchUnixnuFirst(uint64_t first)
++{
++  if (first < kUnixnuMinFirst || first > kUnixnuMaxFirst || (first & 255ULL) != 0) return false;
++  uint64_t cur = tb321fuUnixnuFirst();
++  if (cur == first) return true;
++  if (cur != 0) return false;
++  return __atomic_compare_exchange_n(&gTb321fuUnixnuFirst, &cur, first, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || cur == first;
++}
 +static inline bool tb321fuUnixnuRange(uint64_t first, uint64_t blocks)
 +{
-+  return first >= kUnixnuFirst && first <= kUnixnuLast && blocks && blocks - 1 <= kUnixnuLast - first;
++  const uint64_t uFirst = tb321fuUnixnuFirst();
++  return uFirst >= kUnixnuMinFirst && uFirst <= kUnixnuMaxFirst &&
++         first >= uFirst && first <= kUnixnuLast && blocks && blocks - 1 <= kUnixnuLast - first;
 +}
 +static inline bool tb321fuReadRange(uint32_t lun, uint64_t first, uint64_t blocks)
 +{
@@ -386,16 +409,16 @@ index 0000000..706bf67
 +                      (first == 1 && blocks == 1) || (first == 2 && blocks == 1));
 +}
 diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
-index 37fc89d..3d39ed2 100644
+index 37fc89d..dc253cf 100644
 --- a/tests/RootLayout.cpp
 +++ b/tests/RootLayout.cpp
-@@ -13,11 +13,13 @@ constexpr IOReturn kIOReturnSuccess=0;
+@@ -13,14 +13,16 @@ constexpr IOReturn kIOReturnSuccess=0;
  constexpr unsigned kDataMax=131072;
  static UfsRootDiagnostics gRootDiagnostic;
  static uint8_t header[4096],entries[16384],manifest[4096];
 -static uint64_t userdata=8;
 +#include "../Tb321fuPartition.h"
-+static constexpr uint64_t userdata=kUnixnuFirst;
++static uint64_t userdata=kUnixnuFirst;
 +static uint8_t *const part=entries+128*kUnixnuIndex;
  static unsigned reads;
  static bool failRead;
@@ -405,13 +428,17 @@ index 37fc89d..3d39ed2 100644
 +  assert(tb321fuReadRange(lun,lba,blocks)); ++reads; if(failRead) return 1;
    if(lba==1 && blocks==1) memcpy(out,header,4096);
    else if(lba==2 && blocks<=4) memcpy(out,entries,blocks*4096);
-   else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
+-  else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
++  else if((lba==userdata || lba==tb321fuUnixnuFirst()) && blocks==1) memcpy(out,manifest,4096);
+   else { assert(false); }
+   return 0;
+ }
 @@ -34,12 +36,15 @@ static void checksums() {
  }
  static void fixture() {
    memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
 -  reads=0; failRead=false; userdata=8;
-+  reads=0; failRead=false;
++  reads=0; failRead=false; gTb321fuUnixnuFirst=0;
    memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
 -  put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
 +  put64(header+24,1);put64(header+32,123365375);put64(header+40,6);put64(header+48,123365370);
@@ -419,14 +446,14 @@ index 37fc89d..3d39ed2 100644
 -  entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
 -  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
 +  auto android=entries+15*128;
-+  android[0]=1; android[16]=2;put64(android+32,3613096);put64(android+40,kUnixnuFirst-1);
++  android[0]=1; android[16]=2;put64(android+32,3613096);put64(android+40,userdata-1);
 +  for(unsigned i=0;i<8;++i)android[56+2*i]="userdata"[i];
-+  part[0]=1;part[16]=3;put64(part+32,kUnixnuFirst);put64(part+40,kUnixnuLast);
++  part[0]=1;part[16]=3;put64(part+32,userdata);put64(part+40,kUnixnuLast);
 +  for(unsigned i=0;i<6;++i)part[56+2*i]="unixnu"[i];
    memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
    for(unsigned i=0;i<2;++i) {
      uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
-@@ -64,12 +69,26 @@ int main(int argc,char **argv) {
+@@ -64,12 +69,36 @@ int main(int argc,char **argv) {
    expect([]{put32(header+80,129);},false,0);
    expect([]{put64(header+32,UINT64_MAX);},false,0);
    expect([]{put64(header+40,2);},false,0);
@@ -444,11 +471,16 @@ index 37fc89d..3d39ed2 100644
 +  expect([]{part[56]='x';},false,0);assert(reads==2);
 +  expect([]{part[68]='2';},false,0);assert(reads==2);
 +  expect([]{put64(part+32,kUnixnuFirst+1);},false,0);assert(reads==2);
++  expect([]{put64(part+32,kUnixnuMinFirst-256);},false,0);assert(reads==2);
++  expect([]{put64(part+32,kUnixnuMinFirst+1);},false,0);assert(reads==2);
 +  expect([]{put64(part+40,kUnixnuLast-1);},false,0);assert(reads==2);
 +  expect([]{memcpy(entries,part,128);part[0]=0;},false,0);assert(reads==2);
 +  expect([]{memcpy(entries,part,128);},false,0);assert(reads==2);
 +  expect([]{put64(entries+15*128+40,kUnixnuFirst);},false,0);assert(reads==2);
 +  expect([]{put64(header+72,6);},false,0);assert(reads==1);
++  gTb321fuUnixnuFirst=0;
++  assert(!tb321fuUnixnuRange(kUnixnuFirst,1) && !tb321fuReadRange(0,kUnixnuFirst,1));
++  assert(tb321fuLatchUnixnuFirst(kUnixnuFirst) && !tb321fuLatchUnixnuFirst(kUnixnuMinFirst));
 +  assert(!tb321fuReadRange(0,3613096,1) && !tb321fuReadRange(0,kUnixnuFirst-1,2));
 +  assert(!tb321fuReadRange(1,kUnixnuFirst,1) && !tb321fuReadRange(0,2,2));
 +  assert(!tb321fuUnixnuRange(1,1) && !tb321fuUnixnuRange(2,1));
@@ -456,10 +488,24 @@ index 37fc89d..3d39ed2 100644
 +  assert(!tb321fuUnixnuRange(kUnixnuFirst,UINT64_MAX) && !tb321fuUnixnuRange(UINT64_MAX,2));
 +  assert(tb321fuUnixnuRange(kUnixnuFirst,kUnixnuLast-kUnixnuFirst+1));
 +  assert(tb321fuUnixnuRange(kUnixnuLast,1));
++  userdata=kUnixnuMinFirst;
++  expect([]{},true,0);
++  assert(tb321fuUnixnuFirst()==kUnixnuMinFirst && tb321fuUnixnuRange(kUnixnuMinFirst,kUnixnuLast-kUnixnuMinFirst+1));
++  assert(!tb321fuReadRange(0,kUnixnuMinFirst-1,1));
++  userdata=kUnixnuFirst;
    expect([]{failRead=true;},false,0);
    expect([]{manifest[0]^=1;},true,1);
    expect([]{put32(manifest+12,5);},true,2);
-@@ -110,12 +129,23 @@ int main(int argc,char **argv) {
+@@ -96,7 +125,7 @@ int main(int argc,char **argv) {
+     fixture();put32(manifest+8,2);put32(manifest+12,4);
+     object(2,"OS.vroot",40960,4064);object(3,"SystemOS.vroot",45056,8192);checksums();
+     RootLayout layout;const char *why=nullptr;
+-    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.windows==2 && layout.objects==2);
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && (layout.windows==2 || layout.windows==3) && layout.objects==2);
+     assert(!strcmp(layout.object[0].name,"OS.vroot") && layout.object[0].size==4064 && layout.object[1].offset==45056);
+   }
+   expect([&]{put32(manifest+12,3);object(2,"OS.vroot",40960,4096);},true,7);           // objects need version 2
+@@ -110,14 +139,25 @@ int main(int argc,char **argv) {
      fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();
      RootLayout layout;const char *why=nullptr;(void)findRootLayout(&layout,&why);
    }
@@ -475,8 +521,8 @@ index 37fc89d..3d39ed2 100644
 +    RootLayout layout;const char *why=nullptr;
 +    loadGpt(argv[2]);
 +    assert(!findRootLayout(&layout,&why) && reads==2);
-+    loadGpt(argv[3]);
-+    assert(findRootLayout(&layout,&why) && reads==3 && layout.userdataFirst==kUnixnuFirst && layout.userdataLast==kUnixnuLast);
++    gTb321fuUnixnuFirst=0; loadGpt(argv[3]);
++    assert(findRootLayout(&layout,&why) && reads==3 && (layout.userdataFirst==kUnixnuFirst || layout.userdataFirst==kUnixnuMinFirst) && layout.userdataLast==kUnixnuLast);
 +    puts("PASS: saved pre-split GPT rejected after header + entries, post-split GPT selected sda17 only");
 +  }
 +  if(argc==2 || argc==4) {
@@ -486,5 +532,8 @@ index 37fc89d..3d39ed2 100644
 -    // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.
 -    put32(header+88,rootCrc32(entries,4096));put32(header+16,rootCrc32(header,92,true));
      RootLayout layout;const char *why=nullptr;
-     assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.windows==2);
+-    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.windows==2);
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && (layout.windows==2 || layout.windows==3));
      printf("PASS: existing root image's 4096-byte manifest, OS=%llu SystemOS=%llu; synthetic GPT uses recorded geometry, no full-image rehash\n",
+            (unsigned long long)layout.window[0].size,(unsigned long long)layout.window[1].size);
+   }

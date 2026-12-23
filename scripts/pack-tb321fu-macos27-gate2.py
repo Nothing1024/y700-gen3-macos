@@ -395,6 +395,7 @@ def build_variant(
     fd: bytes,
     out_img: Path,
     scratch: Path,
+    data_seed: Path = DATA_SEED,
 ) -> dict:
     old_cwd = os.getcwd()
     try:
@@ -411,7 +412,7 @@ def build_variant(
             "--kernel",
             str(KERNEL_PATH),
             "--data-ramdisk",
-            str(DATA_SEED),
+            str(data_seed),
             "--owner-trust-cache",
             str(owner_trust),
             "--gpu-addon",
@@ -482,8 +483,23 @@ def main() -> None:
         default="nmv2",
         help="Metal userspace backend to pack into this isolated pure-RAM image (default: nmv2)",
     )
+    ap.add_argument(
+        "--data-seed",
+        type=Path,
+        default=None,
+        help="Explicit packed DBRDISK1 Data seed (.dbr); defaults to .cache/data-macos27-130g.dbr if present else data-macos27-13g.dbr",
+    )
     args = ap.parse_args()
 
+    data_seed = (
+        args.data_seed.resolve()
+        if args.data_seed is not None
+        else (
+            DEVICE / ".cache/data-macos27-130g.dbr"
+            if (DEVICE / ".cache/data-macos27-130g.dbr").is_file()
+            else DATA_SEED
+        )
+    )
     metal_exe = (
         NMV2_BUNDLE / "Contents/MacOS/NativeAdrenoMetal"
         if args.metal_backend == "nmv2"
@@ -494,7 +510,7 @@ def main() -> None:
         KERNEL_PATH,
         APPLE_TRUST,
         VROOT_POLICIES,
-        DATA_SEED,
+        data_seed,
         metal_exe,
         BOOTSHIM_DIR / "apfs_boot_util",
         ABSENT_BIN_DIR / "unixnu-absentd",
@@ -622,6 +638,7 @@ def main() -> None:
             fd,
             init_img,
             scratch,
+            data_seed=data_seed,
         )
         print(
             f"[OK] Packed {init_img.name}: {variants['initdata']['image_bytes']} bytes "
@@ -639,6 +656,7 @@ def main() -> None:
         fd,
         live_img,
         scratch,
+        data_seed=data_seed,
     )
     print(
         f"[OK] Packed {live_img.name}: {variants['live']['image_bytes']} bytes "
@@ -653,7 +671,8 @@ def main() -> None:
         "metal_backend": args.metal_backend,
         "kernel_sha256": sha_file(KERNEL_PATH),
         "vroot_policies_sha256": sha_file(VROOT_POLICIES),
-        "data_seed_sha256": sha_file(DATA_SEED),
+        "data_seed": str(data_seed),
+        "data_seed_sha256": sha_file(data_seed),
         "fd_sha256": sha_bytes(fd),
         "addon_bytes": addon_path.stat().st_size,
         "addon_sha256": sha_file(addon_path),

@@ -11,7 +11,8 @@ kit = "tb321fu"
 [userdata]
 # The OS and Data images live only in the 32 GiB unixnu partition on LUN 0.
 # This section supplies the host image capacity. The driver independently checks sda17.
-first_lba = 114976512
+# Supports both 32 GiB (first_lba=114976512) and expanded 150 GiB (first_lba=84043520) sda17.
+first_lba = 84043520
 last_lba = 123365119
 lba_bytes = 4096
 
@@ -261,7 +262,7 @@ tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 data_seed_tool = "scripts/make-macos-data-seed.py"
-data_gib = 13
+data_gib = 130
 skip_setup = false
 boot_shims = true
 gpu_addon = true

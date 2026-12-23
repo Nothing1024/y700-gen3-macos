@@ -2,7 +2,7 @@
 """Build the TB321FU arm64e source UFS runtime and signed root-policy handoff.
 
 Compiles the public IOBlockStorageDevice implementation, the TB321FU hard-locked
-ShengUfs source (only LUN0 sda17 unixnu, 4 KiB LBA 114976512..123365119, staged
+ShengUfs source (only LUN0 sda17 unixnu, 4 KiB LBA 84043520..123365119 [32-150 GiB], staged
 transfers / native-ufs-zerocopy=0), RamBlock, and the owner-verified root policy
 anchor into build/tb321fu-source-storage/libTbSourceStorage.a.
 """
@@ -375,7 +375,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                   headers=header_report, target=target.TRIPLE,
                   policy_bundle_sha256=sha(out / 'root-policies.bin'),
                   trusted_key_sha256=hashlib.sha256(key).hexdigest(),
-                  hard_lock='unixnu LUN0 4096-byte LBA 114976512..123365119',
+                  hard_lock='unixnu LUN0 4096-byte LBA [84043520..114976512]..123365119 (32-150 GiB sda17)',
                   zerocopy=False, runtime_qualified=False)
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: built {archive} ({archive.stat().st_size} bytes)')
