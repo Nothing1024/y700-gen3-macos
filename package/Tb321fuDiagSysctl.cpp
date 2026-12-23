@@ -39,6 +39,16 @@ unsigned tb321fu_bluetooth_report(char *out, size_t size) __attribute__((weak_im
 unsigned tb321fu_adsp_report(char *out, size_t size) __attribute__((weak_import));
 unsigned tb321fu_audio_report(char *out, size_t size) __attribute__((weak_import));
 unsigned tb321fu_battery_perf_report(char *out, size_t size) __attribute__((weak_import));
+int tb321fu_battery_set_charge_limit(uint32_t pct) __attribute__((weak_import));
+uint32_t tb321fu_battery_get_charge_limit(void) __attribute__((weak_import));
+void tb321fu_rtc_init(void) __attribute__((weak_import));
+void tb321fu_rtc_set_offset(int64_t offsetSec) __attribute__((weak_import));
+int64_t tb321fu_rtc_get_offset(void) __attribute__((weak_import));
+uint32_t tb321fu_rtc_get_seconds(void) __attribute__((weak_import));
+unsigned tb321fu_rtc_perf_report(char *out, size_t size) __attribute__((weak_import));
+void tb321fu_power_idle_init(void) __attribute__((weak_import));
+int tb321fu_display_set_sleep(bool asleep) __attribute__((weak_import));
+unsigned tb321fu_power_idle_report(char *out, size_t size) __attribute__((weak_import));
 typedef unsigned (*tb321fu_perf_reporter_t)(char *out, size_t size);
 void tb321fu_register_perf_reporter(tb321fu_perf_reporter_t fn);
 
@@ -260,6 +270,8 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 	if (&tb321fu_adsp_report && used + 128 < sizeof(buf)) used += tb321fu_adsp_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_audio_report && used + 128 < sizeof(buf)) used += tb321fu_audio_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_battery_perf_report && used + 128 < sizeof(buf)) used += tb321fu_battery_perf_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_rtc_perf_report && used + 128 < sizeof(buf)) used += tb321fu_rtc_perf_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_power_idle_report && used + 128 < sizeof(buf)) used += tb321fu_power_idle_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_touch_gesture_report && used + 128 < sizeof(buf)) used += tb321fu_touch_gesture_report(buf + used, sizeof(buf) - used);
 	if (used + 256 < sizeof(buf)) {
 		uint32_t ds[8] = {};
@@ -348,6 +360,13 @@ sysctl_tb321fu_control SYSCTL_HANDLER_ARGS
 		strlcpy(gLastControl, cmd, sizeof(gLastControl));
 		tb321fu_ramoops_flush();
 		return 0;
+	}
+	if (!strcmp(cmd, "display_sleep=1") || !strcmp(cmd, "display_sleep=0")) {
+		strlcpy(gLastControl, cmd, sizeof(gLastControl));
+		if (&tb321fu_display_set_sleep) {
+			return tb321fu_display_set_sleep(cmd[14] == '1') == 0 ? 0 : EIO;
+		}
+		return ENODEV;
 	}
 	if (!strcmp(cmd, "warm_reset")) {
 		strlcpy(gLastControl, cmd, sizeof(gLastControl));
@@ -499,6 +518,43 @@ sysctl_tb321fu_touch_gestures SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, line, len + 1u);
 }
 
+static int
+sysctl_tb321fu_charge_limit SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (&tb321fu_battery_get_charge_limit) ? static_cast<int>(tb321fu_battery_get_charge_limit()) : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val != 0 && (val < 55 || val > 100)) return EINVAL;
+	if (&tb321fu_battery_set_charge_limit) {
+		return tb321fu_battery_set_charge_limit(static_cast<uint32_t>(val)) == 0 ? 0 : EINVAL;
+	}
+	return 0;
+}
+
+static int
+sysctl_tb321fu_rtc_offset SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int64_t val = (&tb321fu_rtc_get_offset) ? tb321fu_rtc_get_offset() : 0;
+	int err = sysctl_handle_quad(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val < -2600000000LL || val > 2600000000LL) return EINVAL;
+	if (&tb321fu_rtc_set_offset) tb321fu_rtc_set_offset(val);
+	return 0;
+}
+
+static int
+sysctl_tb321fu_rtc_seconds SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	uint32_t sec = (&tb321fu_rtc_get_seconds) ? tb321fu_rtc_get_seconds() : 0u;
+	return sysctl_handle_int(oidp, &sec, 0, req);
+}
+
 // Explicit dynamic CTLFLAG_OID2 nodes (no CTLFLAG_PERMANENT, as required by XNU 12377 sysctl_register_oid).
 static struct sysctl_oid_list tb321fu_children;
 static struct sysctl_oid tb321fu_node_oid;
@@ -512,6 +568,9 @@ static struct sysctl_oid tb321fu_touch_mode_oid;
 static struct sysctl_oid tb321fu_touch_rot_oid;
 static struct sysctl_oid tb321fu_touch_action_oid;
 static struct sysctl_oid tb321fu_touch_gestures_oid;
+static struct sysctl_oid tb321fu_charge_limit_oid;
+static struct sysctl_oid tb321fu_rtc_offset_oid;
+static struct sysctl_oid tb321fu_rtc_seconds_oid;
 
 }  // namespace
 
@@ -647,8 +706,40 @@ tb321fu_diag_sysctl_init(void)
 	tb321fu_touch_gestures_oid.oid_version = SYSCTL_OID_VERSION;
 	sysctl_register_oid(&tb321fu_touch_gestures_oid);
 
-	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id,touch_*} (build=%s)\n",
+	tb321fu_charge_limit_oid.oid_parent = &tb321fu_children;
+	tb321fu_charge_limit_oid.oid_number = OID_AUTO;
+	tb321fu_charge_limit_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_charge_limit_oid.oid_name = "charge_limit";
+	tb321fu_charge_limit_oid.oid_handler = sysctl_tb321fu_charge_limit;
+	tb321fu_charge_limit_oid.oid_fmt = "I";
+	tb321fu_charge_limit_oid.oid_descr = "TB321FU battery charge limit % (0=off, 60..100)";
+	tb321fu_charge_limit_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_charge_limit_oid);
+
+	tb321fu_rtc_offset_oid.oid_parent = &tb321fu_children;
+	tb321fu_rtc_offset_oid.oid_number = OID_AUTO;
+	tb321fu_rtc_offset_oid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_rtc_offset_oid.oid_name = "rtc_offset";
+	tb321fu_rtc_offset_oid.oid_handler = sysctl_tb321fu_rtc_offset;
+	tb321fu_rtc_offset_oid.oid_fmt = "Q";
+	tb321fu_rtc_offset_oid.oid_descr = "TB321FU PMK8550 read-only RTC wall-clock offset (seconds)";
+	tb321fu_rtc_offset_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_rtc_offset_oid);
+
+	tb321fu_rtc_seconds_oid.oid_parent = &tb321fu_children;
+	tb321fu_rtc_seconds_oid.oid_number = OID_AUTO;
+	tb321fu_rtc_seconds_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_rtc_seconds_oid.oid_name = "rtc_seconds";
+	tb321fu_rtc_seconds_oid.oid_handler = sysctl_tb321fu_rtc_seconds;
+	tb321fu_rtc_seconds_oid.oid_fmt = "IU";
+	tb321fu_rtc_seconds_oid.oid_descr = "TB321FU PMK8550 raw hardware RTC seconds (read-only)";
+	tb321fu_rtc_seconds_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_rtc_seconds_oid);
+
+	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id,touch_*,charge_limit,rtc_offset} (build=%s)\n",
 	       kTb321fuBuildId);
+	if (&tb321fu_rtc_init) tb321fu_rtc_init();
+	if (&tb321fu_power_idle_init) tb321fu_power_idle_init();
 	tb321fu_thermal_start();
 	tb321fu_cpufreq_start();
 }

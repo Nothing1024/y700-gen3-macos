@@ -104,6 +104,7 @@ struct Session {
     struct geni_spi spi = {};
     struct tb_nvt_bus bus = {};
     struct tb_nvt_chip chip = {};
+    struct tb_nvt_fw fw = {};
     uint8_t *tx = nullptr, *rx = nullptr, *frame = nullptr;
     uint64_t levelHz[TB_DFS_LEVELS] = {};
     unsigned level = 0, div = 0, modeUsed = 0, orient = 0;
@@ -158,6 +159,20 @@ void (*volatile gTouchSink)(void *) = nullptr;
 void *volatile gTouchSinkCtx = nullptr;
 IOLock *gMailboxLock = nullptr;
 volatile uint32_t gIrqEvents = 0, gIrqBurst = 0;
+volatile uint32_t gTouchAsleep = 0;
+
+extern "C" void tb321fu_touch_set_sleep(bool asleep) {
+    const uint32_t nv = asleep ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gTouchAsleep, nv, __ATOMIC_ACQ_REL);
+    if (prev == nv) return;
+    // Only mask/unmask GIC IRQ if IRQ is armed and NOT latched off by storm guard (stats[0] == 1).
+    if (armcpu_spi_mask && __atomic_load_n(&native_touch_irq_stats[0], __ATOMIC_ACQUIRE) == 1u) {
+        (void)armcpu_spi_mask(TB_TOUCH_INTID, asleep);
+    }
+    // Wake touchThread on BOTH sleep and wake so touchThread performs serialized contact cancellation
+    // without racing publishContacts().
+    thread_wakeup((event_t)&gIrqEvents);
+}
 
 void touchIrq(void *) {
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
@@ -454,8 +469,36 @@ bool armTouchIrq(Session &s) {
     uint32_t off = 0;
     (void)__atomic_compare_exchange_n(&native_touch_irq_stats[0], &off, 1u, false,
                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(TB_TOUCH_INTID, true);
+    }
     printf("[TB321FU-TOUCH] IRQ armed: gpio162->pdc86->spi%u(intid=%u) pdcVer=0x%x cfg=0x%x spiCfg=0x%x->0x%x\n",
            TB_TOUCH_GIC_SPI, TB_TOUCH_INTID, s.pdcVer, s.pdcCfg, s.spiCfgBefore, s.spiCfgAfter);
+    return true;
+}
+
+__attribute__((noinline))
+bool stage4DownloadFw(Session &s) {
+    if (!&tb321fu_touch_firmware || !&tb321fu_touch_firmware_size || !tb321fu_touch_firmware_size) {
+        fail(8, -2); return false;
+    }
+    native_touch_step = 8;
+    int r = tb_nvt_fw_parse(&s.fw, tb321fu_touch_firmware, tb321fu_touch_firmware_size);
+    if (r) { fail(8, r); return false; }
+    printf("[TB321FU-TOUCH] fw parsed: %u bytes parts=%u casc=%d dlm_magic=%d ILM=0x%x@0x%x DLM=0x%x@0x%x\n",
+           tb321fu_touch_firmware_size, s.fw.count, s.fw.cascade_2nd_header, s.fw.cascade_dlm_magic,
+           s.fw.part[0].size, s.fw.part[0].sram_addr, s.fw.part[1].size, s.fw.part[1].sram_addr);
+
+    native_touch_step = 9;
+    s.chip.reset_retries = 60;
+    r = tb_nvt_download_firmware(&s.chip, &s.fw);
+    if (r) {
+        printf("[TB321FU-TOUCH] fw download FAILED rc=%d try=%u st=%u wait=0x%02x polls=%u rst=%02x%02x crc_fl=0x%02x ilm=%08x/%08x dlm=%08x/%08x\n",
+               r, s.chip.dl_attempt, s.chip.dl_stage, s.chip.dl_wait_value, s.chip.dl_polls,
+               s.chip.dl_reset_state[0], s.chip.dl_reset_state[1], s.chip.crc_flags,
+               s.chip.crc_golden[0], s.chip.crc_result[0], s.chip.crc_golden[1], s.chip.crc_result[1]);
+        fail(9, r); return false;
+    }
     return true;
 }
 
@@ -487,29 +530,10 @@ void touchThread(void *, wait_result_t) {
         tb321fu_ramoops_flush();
         if (stage < 4u) break;
 
-        if (!&tb321fu_touch_firmware || !&tb321fu_touch_firmware_size || !tb321fu_touch_firmware_size) {
-            fail(8, -2); break;
-        }
-        native_touch_step = 8;
-        struct tb_nvt_fw fw;
-        int r = tb_nvt_fw_parse(&fw, tb321fu_touch_firmware, tb321fu_touch_firmware_size);
-        if (r) { fail(8, r); break; }
-        printf("[TB321FU-TOUCH] fw parsed: %u bytes parts=%u casc=%d dlm_magic=%d ILM=0x%x@0x%x DLM=0x%x@0x%x\n",
-               tb321fu_touch_firmware_size, fw.count, fw.cascade_2nd_header, fw.cascade_dlm_magic,
-               fw.part[0].size, fw.part[0].sram_addr, fw.part[1].size, fw.part[1].sram_addr);
-
-        native_touch_step = 9;
-        s->chip.reset_retries = 60;
-        r = tb_nvt_download_firmware(&s->chip, &fw);
-        if (r) {
-            printf("[TB321FU-TOUCH] fw download FAILED rc=%d try=%u st=%u wait=0x%02x polls=%u rst=%02x%02x crc_fl=0x%02x ilm=%08x/%08x dlm=%08x/%08x\n",
-                   r, s->chip.dl_attempt, s->chip.dl_stage, s->chip.dl_wait_value, s->chip.dl_polls,
-                   s->chip.dl_reset_state[0], s->chip.dl_reset_state[1], s->chip.crc_flags,
-                   s->chip.crc_golden[0], s->chip.crc_result[0], s->chip.crc_golden[1], s->chip.crc_result[1]);
-            fail(9, r); break;
-        }
+        if (!stage4DownloadFw(*s)) break;
 
         native_touch_step = 10;
+        int r = 0;
         unsigned splitSpi = 1u;
         PE_parse_boot_argn("touch-split-spi", &splitSpi, sizeof(splitSpi));
         struct tb_nvt_fw_info info;
@@ -554,6 +578,24 @@ void touchThread(void *, wait_result_t) {
         unsigned esdCount = 0, spiErrCount = 0, staleTimeoutCount = 0, logged = 0;
 
         for (;;) {
+            if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
+                if (ptState.mask != 0) {
+                    memset(&ptState, 0, sizeof(ptState));
+                    publishContacts(ptState, s->orient, nullptr, nullptr, nullptr);
+                }
+                if (&tb321fu_touch_screen_cancel) tb321fu_touch_screen_cancel();
+                while (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
+                    assert_wait_timeout((event_t)&gIrqEvents, THREAD_UNINT, 250u, 1000u * NSEC_PER_USEC);
+                    if (!__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                        break;
+                    }
+                    (void)thread_block(THREAD_CONTINUE_NULL);
+                }
+                seen = __atomic_load_n(&gIrqEvents, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&gIrqBurst, 0u, __ATOMIC_RELAXED);
+                continue;
+            }
             bool fromTimeout = false;
             if (irqActive() && !initialDrain) {
                 const bool pinHigh = (rd32(s->tlmmIrq.va, 4) & 1u) != 0;
@@ -582,6 +624,7 @@ void touchThread(void *, wait_result_t) {
             }
             initialDrain = false;
             for (;;) {
+                if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) break;
                 seen = __atomic_load_n(&gIrqEvents, __ATOMIC_ACQUIRE);
                 __atomic_store_n(&gIrqBurst, 0u, __ATOMIC_RELAXED);
                 if (tb_nvt_read_point_frame(&s->chip, s->frame)) {
@@ -601,7 +644,7 @@ void touchThread(void *, wait_result_t) {
                         } else {
                             printf("[TB321FU-TOUCH] SPI read recovery -> re-downloading fw\n");
                         }
-                        if (!tb_nvt_download_firmware(&s->chip, &fw)) {
+                        if (!tb_nvt_download_firmware(&s->chip, &s->fw)) {
                             (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                             if (ptState.mask != 0) {
                                 memset(&ptState, 0, sizeof(ptState));
@@ -617,7 +660,7 @@ void touchThread(void *, wait_result_t) {
                         if (++esdCount > 10u) {
                             esdCount = 0;
                             printf("[TB321FU-TOUCH] ESD 0x%02x -> re-downloading fw\n", s->frame[1]);
-                            if (!tb_nvt_download_firmware(&s->chip, &fw)) {
+                            if (!tb_nvt_download_firmware(&s->chip, &s->fw)) {
                                 (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                                 if (ptState.mask != 0) {
                                     memset(&ptState, 0, sizeof(ptState));
@@ -647,7 +690,7 @@ void touchThread(void *, wait_result_t) {
                             } else {
                                 printf("[TB321FU-TOUCH] decode recovery -> re-downloading fw\n");
                             }
-                            if (!tb_nvt_download_firmware(&s->chip, &fw)) {
+                            if (!tb_nvt_download_firmware(&s->chip, &s->fw)) {
                                 (void)tb_nvt_set_page(&s->chip, s->chip.map->event_buf);
                                 if (ptState.mask != 0) {
                                     memset(&ptState, 0, sizeof(ptState));

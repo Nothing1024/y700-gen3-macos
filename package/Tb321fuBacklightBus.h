@@ -153,3 +153,23 @@ static inline int tb_bl_set(TbBlBus *bus, unsigned goal) {
     }
     return 0;
 }
+
+// Explicit KTZ8866 enable-bit sleep/wake power switch (preserves all other bits in TB_BL_ENABLE 0x08).
+static inline int tb_bl_set_power(TbBlBus *bus, int on, unsigned restoreGoal) {
+    if (!bus->allowed || bus->se.address != TB_BL_ADDRESS) return -1;
+    uint8_t en = 0;
+    if (tb_bl_read(bus, TB_BL_ENABLE, &en)) return -2;
+    const uint8_t targetEn = on ? (uint8_t)(en | TB_BL_ON) : (uint8_t)(en & ~TB_BL_ON);
+    if (targetEn != en) {
+        if (geni_i2c_start_write(&bus->se, TB_BL_ENABLE, targetEn) || tb_bl_wait(bus)) return -3;
+        uint8_t rb = 0;
+        if (tb_bl_read(bus, TB_BL_ENABLE, &rb) || rb != targetEn) {
+            bus->allowed = 0;
+            return -4;
+        }
+    }
+    if (on && restoreGoal >= TB_BL_MIN && restoreGoal <= TB_BL_MAX) {
+        return tb_bl_set(bus, restoreGoal);
+    }
+    return 0;
+}

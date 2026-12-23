@@ -69,6 +69,7 @@ Report stats = {};
 struct UiStatus {
     uint64_t target;
     unsigned requests, denied, unknown, applied, failed, shown, raw, metadata;
+    uint32_t sleepWanted, sleepActive, savedLevel;
 };
 UiStatus ui = {};
 
@@ -283,6 +284,11 @@ public:
             return kIOReturnSuccess;
         }
         if (__atomic_load_n(&ui.failed, __ATOMIC_ACQUIRE)) return kIOReturnIOError;
+        if (__atomic_load_n(&ui.sleepWanted, __ATOMIC_ACQUIRE)) {
+            // Defer brightness updates while display is asleep so corebrightnessd never re-illuminates it.
+            __atomic_store_n(&ui.savedLevel, goal, __ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        }
         const uint64_t token = __atomic_add_fetch(&ui.requests, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&ui.raw, rawReq, __ATOMIC_RELAXED);
         __atomic_store_n(&ui.target, (token << 32) | (ms << 16) | goal, __ATOMIC_RELEASE);
@@ -329,17 +335,44 @@ static void serveDisplay(IOService *provider, Engine &engine) {
     __atomic_store_n(&stats.stage, activeStage, __ATOMIC_RELEASE);
     __atomic_store_n(&tb321fu_bl_stage_live, activeStage, __ATOMIC_RELEASE);
     uint64_t last = 0;
+    uint32_t lastSleep = 0;
     while (true) {
         const uint64_t request = __atomic_load_n(&ui.target, __ATOMIC_ACQUIRE);
-        if (request == last) {
+        const uint32_t wantSleep = __atomic_load_n(&ui.sleepWanted, __ATOMIC_ACQUIRE);
+        if (request == last && wantSleep == lastSleep) {
             assert_wait((event_t)&ui.target, THREAD_UNINT);
-            if (__atomic_load_n(&ui.target, __ATOMIC_ACQUIRE) != last)
+            if (__atomic_load_n(&ui.target, __ATOMIC_ACQUIRE) != last ||
+                __atomic_load_n(&ui.sleepWanted, __ATOMIC_ACQUIRE) != lastSleep)
                 clear_wait(current_thread(), THREAD_AWAKENED);
             thread_block(THREAD_CONTINUE_NULL);
             continue;
         }
+        if (wantSleep != lastSleep) {
+            lastSleep = wantSleep;
+            const unsigned restore = __atomic_load_n(&ui.savedLevel, __ATOMIC_ACQUIRE);
+            const unsigned targetLvl = restore >= TB_BL_MIN ? tb_bl_clamp(static_cast<int32_t>(restore)) : shown;
+            if (tb_bl_set_power(&engine.bus, wantSleep ? 0 : 1, targetLvl)) {
+                __atomic_store_n(&ui.failed, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&stats.stage, -43, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb321fu_bl_stage_live, -43, __ATOMIC_RELEASE);
+                return;
+            }
+            __atomic_store_n(&ui.sleepActive, wantSleep, __ATOMIC_RELEASE);
+            if (!wantSleep) {
+                shown = targetLvl;
+                __atomic_store_n(&ui.shown, shown, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb321fu_bl_shown_live, shown, __ATOMIC_RELEASE);
+                display->publish(shown);
+            }
+            last = request;
+            continue;
+        }
+        if (wantSleep) {
+            last = request;
+            continue;
+        }
         last = request;
-        const unsigned goal = request & 0xffffu;
+        const unsigned goal = tb_bl_clamp(static_cast<int32_t>(request & 0xffffu));
         const unsigned ms = (request >> 16) & 0xffffu;
         const unsigned steps = ms ? (ms + 15u) / 16u : 1u;
         const unsigned start = shown;
@@ -410,6 +443,20 @@ extern "C" void tb321fu_bl_start(void) {
     thread_t th = nullptr;
     if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
     else __atomic_store_n(&stats.stage, -99, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t tb321fu_bl_get_level(void) {
+    return __atomic_load_n(&ui.shown, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb321fu_bl_set_sleep(bool asleep) {
+    if (stats.mode != 3 || __atomic_load_n(&ui.failed, __ATOMIC_ACQUIRE)) return;
+    if (asleep) {
+        const uint32_t cur = __atomic_load_n(&ui.shown, __ATOMIC_ACQUIRE);
+        if (cur >= TB_BL_MIN) __atomic_store_n(&ui.savedLevel, cur, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&ui.sleepWanted, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&ui.target);
 }
 
 extern "C" void tb321fu_bl_report(void) {

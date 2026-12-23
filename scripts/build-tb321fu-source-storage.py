@@ -180,6 +180,39 @@ def prepare_ufs(dest):
     if old_map not in txt:
         raise SystemExit('Expected native_ufs_dpu_map anchor in NativeUfs.cpp')
     txt = txt.replace(old_map, new_map, 1)
+
+    # Wave 3 opt-in UFS 4.0 Auto-Hibern8 (`ufs-ah8=<ms>` + `ufs-ah8-force=1` due to TB321FU live.dts
+    # `qcom,broken-ahit-wa` erratum) and `ufs-coherent=1` (covers all 4 cache helpers, default 0 = off).
+    replacements = [
+        (
+            'static void cacheClean (const void *start, size_t length)\n{',
+            'static uint32_t gTbUfsCoherent = 0;\nstatic void cacheClean (const void *start, size_t length)\n{\n  if (gTbUfsCoherent) { __asm__ volatile ("dsb sy" ::: "memory"); return; }',
+        ),
+        (
+            'static void cacheCleanInvalidate (const void *start, size_t length)\n{',
+            'static void cacheCleanInvalidate (const void *start, size_t length)\n{\n  if (gTbUfsCoherent) { __asm__ volatile ("dsb sy" ::: "memory"); return; }',
+        ),
+        (
+            'static void cacheCivac (const void *start, size_t length)\n{',
+            'static void cacheCivac (const void *start, size_t length)\n{\n  if (gTbUfsCoherent) { __asm__ volatile ("dsb sy" ::: "memory"); return; }',
+        ),
+        (
+            'static void cacheInvalidate (const void *start, size_t length)\n{',
+            'static void cacheInvalidate (const void *start, size_t length)\n{\n  if (gTbUfsCoherent) { __asm__ volatile ("dsb sy" ::: "memory"); return; }',
+        ),
+        (
+            '  // NOP OUT proves the transport before touching the SCSI layer.\n  if (hostNop () != kIOReturnSuccess) {',
+            '  uint32_t ufsCoh = 0, ufsAh8 = 0, ufsAh8Force = 0;\n  if (PE_parse_boot_argn ("ufs-coherent", &ufsCoh, sizeof (ufsCoh)) && ufsCoh) gTbUfsCoherent = 1U;\n  // NOP OUT proves the transport before touching the SCSI layer.\n  if (hostNop () != kIOReturnSuccess) {',
+        ),
+        (
+            '    if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {\n      gHost.ready = true;\n      hostEnableInterrupt ();\n      return true;\n    }',
+            '    if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {\n      if (PE_parse_boot_argn ("ufs-ah8", &ufsAh8, sizeof (ufsAh8)) && ufsAh8 > 0U) {\n        (void)PE_parse_boot_argn ("ufs-ah8-force", &ufsAh8Force, sizeof (ufsAh8Force));\n        const uint32_t cap = read32 (gHost.hc, 0x00);\n        if (!ufsAh8Force) {\n          printf ("[TB321FU-UFS] qcom,broken-ahit-wa present (cap=0x%x) -> skipping AHIT unless ufs-ah8-force=1\\n", cap);\n        } else if (cap & (1U << 23)) {\n          const uint32_t ms = (ufsAh8 == 1U) ? 150U : (ufsAh8 > 1000U ? 1000U : ufsAh8);\n          const uint32_t ahit = (3U << 10) | ms;\n          write32 (gHost.hc, 0x18, ahit);\n          __asm__ volatile ("dsb sy" ::: "memory");\n          gRootDiagnostic.ahit = read32 (gHost.hc, 0x18);\n          printf ("[TB321FU-UFS] Auto-Hibern8 forced: ms=%u ahit=0x%x coherent=%u\\n", ms, gRootDiagnostic.ahit, gTbUfsCoherent);\n        }\n      }\n      gHost.ready = true;\n      hostEnableInterrupt ();\n      return true;\n    }',
+        ),
+    ]
+    for old_s, new_s in replacements:
+        if old_s not in txt:
+            raise SystemExit(f'Expected NativeUfs.cpp Wave 3 anchor not found: {old_s[:48]!r}')
+        txt = txt.replace(old_s, new_s, 1)
     ufs_cpp.write_text(txt)
 
 

@@ -7,6 +7,7 @@ umask 077
 dir=/private/var/db/tb321fu-persist
 saved=$dir/nvram.txt
 baseline=$dir/nvram-boot.txt
+rtcoff=$dir/rtc-offset.txt
 clock=/private/var/db/tb321fu-clock
 /bin/mkdir -p "$dir" && /bin/chmod 700 "$dir"
 
@@ -31,6 +32,16 @@ keep() {
 write_records() { [ -z "$1" ] || printf '%s\n' "$1"; }
 
 save() {
+    # Persist PMK8550 RTC wall-clock offset ONLY when changed (no 60s disk churn).
+    rtc_s=$(/usr/sbin/sysctl -n kern.tb321fu.rtc_seconds 2>/dev/null || true)
+    now_s=$(/bin/date -u +%s 2>/dev/null || true)
+    if [ -n "$rtc_s" ] && [ "$rtc_s" -gt 0 ] 2>/dev/null && [ -n "$now_s" ] && [ "$now_s" -ge 1704067200 ] 2>/dev/null; then
+        cur_off=$((now_s - rtc_s))
+        if ! printf '%s\n' "$cur_off" | /usr/bin/cmp -s - "$rtcoff" 2>/dev/null; then
+            /usr/sbin/sysctl -w "kern.tb321fu.rtc_offset=$cur_off" >/dev/null 2>&1 || true
+            printf '%s\n' "$cur_off" > "$rtcoff.new" && /bin/mv -f "$rtcoff.new" "$rtcoff"
+        fi
+    fi
     records=$(current) || return 1
     records=$(printf '%s\n' "$records" | keep) || return 1
     write_records "$records" | /usr/bin/cmp -s - "$saved" 2>/dev/null && return 0
@@ -39,6 +50,24 @@ save() {
 
 session=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)
 if [ "$session" != "$(/bin/cat "$dir/session" 2>/dev/null)" ]; then
+    if [ -s "$rtcoff" ]; then
+        saved_off=$(/bin/cat "$rtcoff" 2>/dev/null | /usr/bin/awk '/^-?[0-9]+$/ { print; exit }')
+        rtc_s=$(/usr/sbin/sysctl -n kern.tb321fu.rtc_seconds 2>/dev/null || true)
+        if [ -n "$saved_off" ] && [ -n "$rtc_s" ] && [ "$rtc_s" -gt 0 ] 2>/dev/null; then
+            wall_s=$((rtc_s + saved_off))
+            floor_s=$(/usr/bin/stat -f %m "$clock" 2>/dev/null || echo 1704067200)
+            now_s=$(/bin/date -u +%s 2>/dev/null || echo 0)
+            if [ "$wall_s" -ge 1704067200 ] && [ "$wall_s" -le 2524608000 ] && [ "$wall_s" -ge "$floor_s" ]; then
+                /usr/sbin/sysctl -w "kern.tb321fu.rtc_offset=$saved_off" >/dev/null 2>&1 || true
+                if [ "$wall_s" -gt "$now_s" ]; then
+                    # Apply accurate PMK8550 hardware RTC wall time immediately at boot.
+                    fmt=$(/bin/date -u -r "$wall_s" +%m%d%H%M%Y.%S 2>/dev/null || true)
+                    [ -n "$fmt" ] && /bin/date -u "$fmt" >/dev/null 2>&1 &&
+                        say "applied PMK8550 RTC wall time (rtc=$rtc_s off=$saved_off)"
+                fi
+            fi
+        fi
+    fi
     if ! current > "$baseline.new" || ! /bin/mv -f "$baseline.new" "$baseline"; then
         /bin/rm -f "$baseline.new"
         say "could not capture boot NVRAM"

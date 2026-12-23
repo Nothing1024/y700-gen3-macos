@@ -258,6 +258,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 @property (strong) NSSegmentedControl *segRotate;
 @property (strong) NSSegmentedControl *segTouchMode;
 @property (strong) NSButton *btnGameMode;
+@property (strong) NSButton *btnChargeLimit;
 @end
 
 @implementation TbStatusDelegate
@@ -273,7 +274,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
 - (void)buildPopover {
     NSViewController *vc = [[NSViewController alloc] init];
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 444)];
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 476)];
     vc.view = root;
 
     NSStackView *stack = [[NSStackView alloc] initWithFrame:NSInsetRect(root.bounds, 14, 12)];
@@ -348,18 +349,24 @@ static OSStatus requestCleanRestartToAndroid(void) {
     row2.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     row2.spacing = 8;
 
+    self.btnChargeLimit = [NSButton buttonWithTitle:L(@"80% Cap: OFF", @"80%充电: 关")
+                                             target:self
+                                             action:@selector(onToggleChargeLimit:)];
+    self.btnChargeLimit.bezelStyle = NSBezelStyleRounded;
+    [row2 addArrangedSubview:self.btnChargeLimit];
+
     NSButton *btnDiag = [NSButton buttonWithTitle:L(@"Export Diagnostics", @"导出脱敏诊断")
                                            target:self
                                            action:@selector(onExportDiag:)];
     btnDiag.bezelStyle = NSBezelStyleRounded;
     [row2 addArrangedSubview:btnDiag];
+    [stack addArrangedSubview:row2];
 
     NSButton *btnAndroid = [NSButton buttonWithTitle:L(@"Reboot to Android", @"重启回 Android")
                                               target:self
                                               action:@selector(onRebootAndroid:)];
     btnAndroid.bezelStyle = NSBezelStyleRounded;
-    [row2 addArrangedSubview:btnAndroid];
-    [stack addArrangedSubview:row2];
+    [stack addArrangedSubview:btnAndroid];
 
     self.popover = [[NSPopover alloc] init];
     self.popover.behavior = NSPopoverBehaviorTransient;
@@ -464,6 +471,14 @@ static OSStatus requestCleanRestartToAndroid(void) {
     NSString *gmState = [NSString stringWithContentsOfFile:gmPath encoding:NSUTF8StringEncoding error:nil];
     BOOL gmOn = (gmState && [gmState containsString:@"active=1"]);
     self.btnGameMode.title = gmOn ? L(@"Game Mode: ON", @"游戏模式: 开") : L(@"Game Mode: OFF", @"游戏模式: 关");
+
+    int chgCap = 0;
+    size_t csz = sizeof(chgCap);
+    if (sysctlbyname("kern.tb321fu.charge_limit", &chgCap, &csz, NULL, 0) == 0) {
+        self.btnChargeLimit.title = (chgCap >= 55 && chgCap < 100)
+            ? [NSString stringWithFormat:L(@"%d%% Cap: ON", @"%d%%充电: 开"), chgCap]
+            : L(@"80% Cap: OFF", @"80%充电: 关");
+    }
 }
 
 - (void)onStatusClick:(id)sender {
@@ -520,6 +535,16 @@ static OSStatus requestCleanRestartToAndroid(void) {
 - (void)onToggleGameMode:(id)sender {
     (void)sender;
     notify_post("org.tb321fu.gamemode.toggle");
+}
+
+- (void)onToggleChargeLimit:(id)sender {
+    (void)sender;
+    int cur = 0;
+    size_t sz = sizeof(cur);
+    (void)sysctlbyname("kern.tb321fu.charge_limit", &cur, &sz, NULL, 0);
+    int next = (cur >= 55 && cur < 100) ? 0 : 80;
+    (void)sysctlbyname("kern.tb321fu.charge_limit", NULL, NULL, &next, sizeof(next));
+    [self refreshUI];
 }
 
 - (void)onExportDiag:(id)sender {

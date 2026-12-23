@@ -115,14 +115,12 @@ def sdk_path():
             return value
     except Exception:
         pass
-    # The iOS SDK comes from UNIXNU_IOS_SDKROOT or the sibling toolchain cache next to the device repo.
-    device_root = Path(os.environ.get('UNIXNU_DEVICE', str(ROOT))).resolve()
+    # The iOS SDK comes from the device repository's toolchain cache, next to the core checkout.
     for candidate in (os.environ.get('UNIXNU_IOS_SDKROOT'),
-                      str(device_root.parent / 'clt-ios-toolchain/iPhoneOS.sdk'),
-                      str(ROOT.parent / 'clt-ios-toolchain/iPhoneOS.sdk')):
+                      '/Users/nothing/Y700刷机资料库/unixnu/clt-ios-toolchain/iPhoneOS.sdk'):
         if candidate and Path(candidate).is_dir():
             return str(candidate)
-    raise SystemExit('iPhoneOS SDK not found for assembly compilation (set UNIXNU_IOS_SDKROOT)')
+    raise SystemExit('iPhoneOS SDK not found for assembly compilation')
 
 
 def objcopy():
@@ -1142,6 +1140,10 @@ cpufreq_obj = compile_cpp(cpufreq_src, STAGE / 'Tb321fuCpuFreq.o', extra=('-I', 
 dpu_pwr_src = KITS / 'Tb321fuDpuPower.cpp'
 dpu_pwr_obj = compile_cpp(dpu_pwr_src, STAGE / 'Tb321fuDpuPower.o',
                           extra=('-I', str(KITS), '-I', str(SHENG_PACKAGE)))
+rtc_src = KITS / 'Tb321fuRtc.cpp'
+rtc_obj = compile_cpp(rtc_src, STAGE / 'Tb321fuRtc.o', extra=('-I', str(KITS)))
+pwr_idle_src = KITS / 'Tb321fuPowerIdle.cpp'
+pwr_idle_obj = compile_cpp(pwr_idle_src, STAGE / 'Tb321fuPowerIdle.o', extra=('-I', str(KITS)))
 
 # ---------------------------------------------------------------------------
 # 7. Track C2: Hardware Video Decode (QcomIris VPU 3.3 + AppleVideoToolboxParavirtualizationDriver)
@@ -1401,7 +1403,7 @@ stage_objects = [
     gate1_obj, stubs_obj, diag_obj,
     geni_spi_obj, nvt_proto_obj, touch_obj, nvt_fw_obj, buttons_obj,
     geni_obj, bl_obj,
-    rpmh_vote_obj, thermal_obj, thermal_lvl_late, cpufreq_obj, dpu_pwr_obj,
+    rpmh_vote_obj, thermal_obj, thermal_lvl_late, cpufreq_obj, dpu_pwr_obj, rtc_obj, pwr_idle_obj,
     aes_late, aes_bind, aes_addr, aes_probe,
     hid_late, hid_bind, hid_addr, hid_probe,
     eth_late, eth_bind, eth_addr,
@@ -1430,6 +1432,7 @@ source_paths = display_sources + [
     KITS / 'Tb321fuDiagSysctl.cpp',
     KITS / 'PadPlatformLock.h', KITS / 'PadRpmhVote.h', rpmh_vote_src,
     KITS / 'PadThermal.h', thermal_src, thermal_lvl_src, cpufreq_src, KITS / 'Tb321fuDpuPower.h', dpu_pwr_src,
+    KITS / 'Tb321fuPowerProto.h', rtc_src, pwr_idle_src,
     geni_spi_src, nvt_proto_src, touch_src, buttons_src, usb_src,
     KITS / 'Tb321fuBacklight.cpp', GENI_DIR / 'GeniI2c.c', GENI_DIR / 'GeniI2c.h',
 ]

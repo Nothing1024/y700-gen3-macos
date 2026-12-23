@@ -9,6 +9,8 @@
 #include "Tb321fuTouchBoard.h"
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" bool tb321fu_display_is_asleep(void) __attribute__((weak_import));
+extern "C" int tb321fu_display_set_sleep(bool asleep) __attribute__((weak_import));
 extern "C" {
 // [0] stage (1 mapped, 2 configured, 3 armed, <0 failed), [1] irqs, [2] reports, [3] pressed mask,
 // [4] PON APID, [5] GPIO6 APID, [6] other APIDs cleared, [7] PDC ver, [8] last error, [9] spurious irqs
@@ -232,6 +234,16 @@ void buttonsThread(void *, wait_result_t) {
         if (mask != last) {
             last = mask;
             native_buttons_stats[3] = static_cast<int32_t>(mask);
+            if (mask != 0u && &tb321fu_display_is_asleep && &tb321fu_display_set_sleep &&
+                tb321fu_display_is_asleep()) {
+                (void)tb321fu_display_set_sleep(false);
+                // Consume the wake button press so it does not also trigger volume/power UI.
+                assert_wait((event_t)&gEvents, THREAD_UNINT);
+                if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+                else thread_block(THREAD_CONTINUE_NULL);
+                seen = gEvents;
+                continue;
+            }
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {
                 sink(gSinkCtx, mask);

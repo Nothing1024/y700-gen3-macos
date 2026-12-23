@@ -28,6 +28,7 @@ extern "C" void tb321fu_battery_static_init(void) __asm__("__GLOBAL__sub_I_Tb321
 #include "Tb321fuProfile.h"
 #include "ShengAdsp.h"
 #include "Tb321fuBatteryGet.h"
+#include "Tb321fuPowerProto.h"
 #include "PadThermal.h"
 
 extern "C" volatile int32_t tb321fu_battery_temp_mc = PAD_THERMAL_NONE;
@@ -79,6 +80,12 @@ unsigned generation,wanted;
 bool linked;
 int response;
 int32_t answer;
+bool waitingSet;
+uint32_t waitingSetOp, waitingSetProp;
+int setResponse;
+tb321fupower::TbChargeLimitState chgLimit;
+uint32_t chgLimitHwEnabled;
+uint32_t chgLimitCmdSent, chgLimitCmdOk, chgLimitCmdErr;
 
 // A process name is only a diagnostic hint, never a permission decision.
 // Ignore resident boots. No PID, path, payload or caller name is logged.
@@ -118,11 +125,22 @@ void onState(void *,int up) {
     if (linked) ++counts.up;
     else ++counts.down;
     wanted=TbFields;
+    waitingSet=false;
     IOSimpleLockUnlock(guard);
 }
 void onMessage(void *,const uint8_t *message,uint32_t size) {
     Tb321fuBatteryReading reading={};
     IOSimpleLockLock(guard);
+    if (linked && waitingSet && !setResponse && message && size >= TbMessage &&
+        tb321fu_battery_word(message) == TbBatteryOwner &&
+        tb321fu_battery_word(message + 4) == 1u &&
+        tb321fu_battery_word(message + 8) == waitingSetOp &&
+        tb321fu_battery_word(message + 12) == waitingSetProp) {
+        setResponse = (tb321fu_battery_word(message + 20) == 0u) ? 1 : -1;
+        ++counts.accepted;
+        IOSimpleLockUnlock(guard);
+        return;
+    }
     int result=tb321fu_battery_receive(&reading,wanted,message,size);
     if (linked && result && !response) {
         answer=reading.values[wanted];
@@ -130,6 +148,47 @@ void onMessage(void *,const uint8_t *message,uint32_t size) {
         ++counts.accepted;
     } else ++counts.ignored;
     IOSimpleLockUnlock(guard);
+}
+
+// Verified TB321FU SM8650P qti_battery_charger.ko request/reply SET (one request in flight):
+//   op=0x31, batt_id=0, prop=0x18 (24 = charge_control_en), val=0|1.
+bool sendBatterySet(unsigned epoch, uint32_t op, uint32_t prop, uint32_t value) {
+    uint8_t frame[TbMessage] = {};
+    const uint32_t words[6] = { TbBatteryOwner, 1u, op, 0u, prop, value };
+    for (unsigned i = 0; i < TbMessage; ++i) frame[i] = static_cast<uint8_t>(words[i / 4] >> ((i % 4) * 8));
+    IOSimpleLockLock(guard);
+    if (generation != epoch || !linked) {
+        IOSimpleLockUnlock(guard);
+        return false;
+    }
+    waitingSet = true;
+    waitingSetOp = op;
+    waitingSetProp = prop;
+    setResponse = 0;
+    ++chgLimitCmdSent;
+    IOSimpleLockUnlock(guard);
+
+    if (sheng_adsp_send(channel, frame, sizeof(frame)) != 0) {
+        IOSimpleLockLock(guard);
+        waitingSet = false;
+        ++chgLimitCmdErr;
+        IOSimpleLockUnlock(guard);
+        return false;
+    }
+    for (unsigned i = 0; i < 200u; ++i) {
+        IOSleep(5);
+        IOSimpleLockLock(guard);
+        if (!linked || generation != epoch || setResponse != 0 || i == 199u) {
+            const bool ok = (linked && generation == epoch && setResponse == 1);
+            waitingSet = false;
+            if (ok) ++chgLimitCmdOk;
+            else ++chgLimitCmdErr;
+            IOSimpleLockUnlock(guard);
+            return ok;
+        }
+        IOSimpleLockUnlock(guard);
+    }
+    return false;
 }
 
 bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
@@ -533,7 +592,24 @@ void batteryWorker(void *,wait_result_t) {
         counts.last=reading;
         counts.percent=percent;
         counts.stage=percent>=0?3:-3;
+        const tb321fupower::TbChgAction chgAct = tb321fupower::tbChargeLimitPlan(
+            chgLimit, percent >= 0, reading.values[TbOnline] == 1,
+            percent >= 0 ? static_cast<uint32_t>(percent) : 0u);
+        const bool hwEn = (chgLimitHwEnabled != 0u);
+        if (!hwEn && chgAct != tb321fupower::TB_CHG_NONE) {
+            // Software/AppleSMC-advisory mode commits immediately; hardware mode commits ONLY on ADSP ACK.
+            tb321fupower::tbChargeLimitCommit(chgLimit, chgAct);
+        }
         IOSimpleLockUnlock(guard);
+        if (hwEn && chgAct != tb321fupower::TB_CHG_NONE) {
+            // Verified TB321FU qti_battery_charger.ko: op=0x31, prop=0x18 (24), val=1 pauses / val=0 resumes.
+            const uint32_t val = (chgAct == tb321fupower::TB_CHG_PAUSE) ? 1u : 0u;
+            if (sendBatterySet(epoch, 0x31u, 0x18u, val)) {
+                IOSimpleLockLock(guard);
+                tb321fupower::tbChargeLimitCommit(chgLimit, chgAct);
+                IOSimpleLockUnlock(guard);
+            }
+        }
         consecutive=percent>=0?consecutive+1:0;
         if (mode==2 && consecutive>=2) {
             if (!source) {
@@ -690,6 +766,11 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
         __atomic_store_n(&gSmcChargeState,
                          tb321fupower::packSmcChargeState(result.value.limit, result.value.flags),
                          __ATOMIC_RELEASE);
+        if (guard) {
+            IOSimpleLockLock(guard);
+            tb321fupower::tbChargeLimitSet(chgLimit, result.value.limit);
+            IOSimpleLockUnlock(guard);
+        }
     }
     args->structureOutputSize = result.outputSize;
     return kIOReturnSuccess;
@@ -729,9 +810,17 @@ extern "C" void tb321fu_battery_open(void) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     static volatile int opened=0;
     if (__atomic_exchange_n(&opened,1,__ATOMIC_ACQ_REL)) return;
-    unsigned enabled=1, adspMode=2;
+    unsigned enabled=1, adspMode=2, chgHw=0, initCap=0;
     PE_parse_boot_argn("battery",&enabled,sizeof(enabled));
     PE_parse_boot_argn("adsp",&adspMode,sizeof(adspMode));
+    PE_parse_boot_argn("charge-limit-hw",&chgHw,sizeof(chgHw));
+    PE_parse_boot_argn("charge-limit",&initCap,sizeof(initCap));
+    chgLimitHwEnabled = chgHw ? 1u : 0u;
+    if (tb321fupower::tbChargeLimitValidPct(initCap)) {
+        const uint32_t normCap = (initCap == 100u) ? 0u : initCap;
+        tb321fupower::tbChargeLimitSet(chgLimit, normCap);
+        __atomic_store_n(&gSmcChargeState, tb321fupower::packSmcChargeState(normCap, 0u), __ATOMIC_RELEASE);
+    }
     if (!enabled || adspMode<2) return;
     mode=2;
     sampleService=false;
@@ -762,17 +851,46 @@ extern "C" void tb321fu_battery_open(void) {
     thread_deallocate(thread);
 }
 
+extern "C" int tb321fu_battery_set_charge_limit(uint32_t pct) {
+    if (!tb321fupower::tbChargeLimitValidPct(pct)) return -1;
+    if (guard) {
+        IOSimpleLockLock(guard);
+        tb321fupower::tbChargeLimitSet(chgLimit, pct);
+        IOSimpleLockUnlock(guard);
+    } else {
+        tb321fupower::tbChargeLimitSet(chgLimit, pct);
+    }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const uint32_t norm = (pct == 100u) ? 0u : pct;
+    const tb321fupower::SmcChargeState cur =
+        tb321fupower::unpackSmcChargeState(__atomic_load_n(&gSmcChargeState, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gSmcChargeState, tb321fupower::packSmcChargeState(norm, cur.flags), __ATOMIC_RELEASE);
+#endif
+    return 0;
+}
+
+extern "C" uint32_t tb321fu_battery_get_charge_limit(void) {
+    if (!guard) return chgLimit.limitPct;
+    IOSimpleLockLock(guard);
+    const uint32_t v = chgLimit.limitPct;
+    IOSimpleLockUnlock(guard);
+    return v;
+}
+
 extern "C" unsigned tb321fu_battery_perf_report(char *out,size_t room) {
     if (!guard || !out || !room) return 0;
     IOSimpleLockLock(guard);
     const Stats s=counts;
+    const tb321fupower::TbChargeLimitState cl = chgLimit;
+    const uint32_t clSent = chgLimitCmdSent, clOk = chgLimitCmdOk, clErr = chgLimitCmdErr, clHw = chgLimitHwEnabled;
     IOSimpleLockUnlock(guard);
     const auto *v=s.last.values;
     const int n=snprintf(out,room,
-        "TB321FU battery: stage=%d pct=%d status=%d present=%d mv=%d ma=%d temp_cC=%d online=%d cycles=%d design_mah=%d full_mah=%d up=%u rounds=%u pub=%d valid=0x%x smc_calls=%u\n",
+        "TB321FU battery: stage=%d pct=%d status=%d present=%d mv=%d ma=%d temp_cC=%d online=%d cycles=%d design_mah=%d full_mah=%d up=%u rounds=%u pub=%d valid=0x%x smc_calls=%u chg_lim=(%u%%,p=%u,hw=%u,tx=%u,ok=%u,err=%u)\n",
         s.stage,s.percent,v[TbStatus],v[TbPresent],v[TbVoltage]/1000,v[TbCurrent]/1000,
         v[TbTemperature],v[TbOnline],v[TbCycleCount],v[TbDesignCap]/1000,v[TbFullCap]/1000,
-        s.up,s.rounds,s.published,s.last.valid,tb321fu_smc_calls_count());
+        s.up,s.rounds,s.published,s.last.valid,tb321fu_smc_calls_count(),
+        cl.limitPct,cl.paused?1u:0u,clHw,clSent,clOk,clErr);
     return (n>0 && static_cast<size_t>(n)<room)?static_cast<unsigned>(n):0;
 }
 
