@@ -98,9 +98,8 @@ def build_osk() -> None:
     ])
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
          "--identifier", "org.tb321fu.osk", "--entitlements", str(ent), str(out)])
-    plist_dst = STAGE / "Library/LaunchAgents/org.tb321fu.osk.plist"
-    plist_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(TOOLS / "tb321fu-osk/org.tb321fu.osk.plist", plist_dst)
+    # Keep bin/tb321fu-osk available on demand without double-launching Apple Accessibility Keyboard
+    # alongside org.tb321fu.liquidkbd.plist.
 
 
 def build_status_app() -> None:
@@ -353,6 +352,148 @@ def build_apfs_boot_util() -> None:
          "--identifier", "com.apple.apfs_boot_util", str(out)])
 
 
+def build_touch_control() -> None:
+    src = TOOLS / "tb321fu-touch-control/tb321fu-touch-control.m"
+    out = STAGE / "bin/tb321fu-touch-control"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ent = STAGE / ".postevent-entitlements.plist"
+    ent.write_bytes(plistlib.dumps({
+        "com.apple.private.tcc.allow": ["kTCCServicePostEvent"],
+    }, fmt=plistlib.FMT_XML))
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "AppKit", "-framework", "Foundation",
+        "-framework", "CoreGraphics", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.touch-control", "--entitlements", str(ent), str(out)])
+    ent.unlink()
+    plist_dst = STAGE / "Library/LaunchAgents/org.tb321fu.touch-control.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(TOOLS / "tb321fu-touch-control/org.tb321fu.touch-control.plist", plist_dst)
+
+
+def build_liquid_keyboard() -> None:
+    src = TOOLS / "tb321fu-osk/Tb321fuLiquidKeyboard.mm"
+    out = STAGE / "bin/tb321fu-liquidkbd"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ent = STAGE / ".postevent-entitlements.plist"
+    ent.write_bytes(plistlib.dumps({
+        "com.apple.private.tcc.allow": ["kTCCServicePostEvent"],
+    }, fmt=plistlib.FMT_XML))
+    run([
+        CLANGXX, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
+        "-I", str(TOOLS / "tb321fu-osk"),
+        "-Wl,-segalign,0x1000",
+        str(src), "-o", str(out),
+        "-framework", "AppKit", "-framework", "Foundation",
+        "-framework", "CoreGraphics", "-framework", "IOKit", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.liquidkbd", "--entitlements", str(ent), str(out)])
+    ent.unlink()
+    plist_dst = STAGE / "Library/LaunchAgents/org.tb321fu.liquidkbd.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(TOOLS / "tb321fu-osk/org.tb321fu.liquidkbd.plist", plist_dst)
+
+
+def build_unlock_suite() -> None:
+    udir = TOOLS / "tb321fu-unlock"
+    # 1. Root daemon tb321fu-unlockd
+    daemon_out = STAGE / "bin/tb321fu-unlockd"
+    daemon_out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-I", str(udir), "-Wl,-segalign,0x1000",
+        str(udir / "tb321fu-unlockd.m"), "-o", str(daemon_out),
+        "-framework", "Foundation", "-framework", "Security", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "com.tb321fu.unlockd", str(daemon_out)])
+    plist_dst = STAGE / "Library/LaunchDaemons/com.tb321fu.unlockd.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(udir / "com.tb321fu.unlockd.plist", plist_dst)
+
+    # 2. CLI & AuthDB manager tb321fu-unlock-ctl
+    ctl_out = STAGE / "bin/tb321fu-unlock-ctl"
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-I", str(udir), "-Wl,-segalign,0x1000",
+        str(udir / "tb321fu-unlock-ctl.m"), "-o", str(ctl_out),
+        "-framework", "Foundation", "-framework", "Security", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.unlock-ctl", str(ctl_out)])
+
+    # 3. AuthorizationPlugin bundle (staged under security-plugins/ for automatic TrustCache CDHash)
+    bundle = STAGE / "security-plugins/Tb321fuUnlockPlugin.bundle"
+    macos_dir = bundle / "Contents/MacOS"
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": "Tb321fuUnlockPlugin",
+        "CFBundleIdentifier": "org.tb321fu.unlock.plugin",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Tb321fuUnlockPlugin",
+        "CFBundlePackageType": "BNDL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "14.0",
+    }
+    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+    plugin_out = macos_dir / "Tb321fuUnlockPlugin"
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
+        "-I", str(udir), "-bundle", "-Wl,-segalign,0x1000",
+        str(udir / "Tb321fuUnlockPlugin.m"), "-o", str(plugin_out),
+        "-framework", "AppKit", "-framework", "Foundation", "-framework", "Security", "-lobjc",
+    ])
+    plugin_out.chmod(0o755)
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.unlock.plugin", str(bundle)])
+
+
+def build_ipa_catalyst() -> None:
+    idir = TOOLS / "tb321fu-ipa-catalyst"
+    out = STAGE / "bin/tb321fu-ipa-catalyst"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-I", str(idir), "-Wl,-segalign,0x1000",
+        str(idir / "tb321fu-ipa-catalyst.m"), "-o", str(out),
+        "-framework", "Foundation", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.ipa-catalyst", str(out)])
+
+
+def build_gamemode() -> None:
+    gdir = TOOLS / "tb321fu-gamemode"
+    out = STAGE / "bin/tb321fu-gamemode"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        CLANG, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
+        "-Wl,-segalign,0x1000",
+        str(gdir / "tb321fu-gamemode.m"), "-o", str(out),
+        "-framework", "AppKit", "-framework", "Foundation",
+        "-framework", "CoreGraphics", "-framework", "IOKit", "-lobjc",
+    ])
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.tb321fu.gamemode", str(out)])
+    plist_dst = STAGE / "Library/LaunchAgents/org.tb321fu.gamemode.plist"
+    plist_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(gdir / "org.tb321fu.gamemode.plist", plist_dst)
+
+
 def main() -> None:
     if STAGE.exists():
         shutil.rmtree(STAGE)
@@ -367,6 +508,11 @@ def main() -> None:
     build_bootguard()
     build_collect_diag()
     build_thermald()
+    build_touch_control()
+    build_liquid_keyboard()
+    build_unlock_suite()
+    build_ipa_catalyst()
+    build_gamemode()
     build_apfs_boot_util()
     stage_daemons()
     print(f"[OK] All Batch A + Batch B UX/system tools staged under {STAGE}")

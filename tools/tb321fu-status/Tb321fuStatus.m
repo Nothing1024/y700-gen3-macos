@@ -256,6 +256,8 @@ static OSStatus requestCleanRestartToAndroid(void) {
 @property (strong) NSTextField *lblNet;
 @property (strong) NSTextField *lblBuild;
 @property (strong) NSSegmentedControl *segRotate;
+@property (strong) NSSegmentedControl *segTouchMode;
+@property (strong) NSButton *btnGameMode;
 @end
 
 @implementation TbStatusDelegate
@@ -271,7 +273,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
 - (void)buildPopover {
     NSViewController *vc = [[NSViewController alloc] init];
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 368)];
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 444)];
     vc.view = root;
 
     NSStackView *stack = [[NSStackView alloc] initWithFrame:NSInsetRect(root.bounds, 14, 12)];
@@ -315,28 +317,49 @@ static OSStatus requestCleanRestartToAndroid(void) {
                                                              action:@selector(onRotateChanged:)];
     [stack addArrangedSubview:self.segRotate];
 
+    NSTextField *tmLbl = [self makeLabel:secFont color:NSColor.secondaryLabelColor];
+    tmLbl.stringValue = L(@"Touch Input Mode (4-Finger Tap)", @"触控模式（4指轻点快捷切换）");
+    [stack addArrangedSubview:tmLbl];
+
+    self.segTouchMode = [NSSegmentedControl segmentedControlWithLabels:@[L(@"Direct Touch", @"直接触控"), L(@"Trackpad", @"触控板")]
+                                                          trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                target:self
+                                                                action:@selector(onTouchModeChanged:)];
+    [stack addArrangedSubview:self.segTouchMode];
+
     NSStackView *row = [[NSStackView alloc] init];
     row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     row.spacing = 8;
 
-    NSButton *btnOsk = [NSButton buttonWithTitle:L(@"Toggle Keyboard", @"切换屏幕键盘")
+    NSButton *btnOsk = [NSButton buttonWithTitle:L(@"Liquid Keyboard", @"毛玻璃键盘")
                                           target:self
                                           action:@selector(onToggleOsk:)];
     btnOsk.bezelStyle = NSBezelStyleRounded;
     [row addArrangedSubview:btnOsk];
 
+    self.btnGameMode = [NSButton buttonWithTitle:L(@"Game Mode", @"游戏模式")
+                                          target:self
+                                          action:@selector(onToggleGameMode:)];
+    self.btnGameMode.bezelStyle = NSBezelStyleRounded;
+    [row addArrangedSubview:self.btnGameMode];
+    [stack addArrangedSubview:row];
+
+    NSStackView *row2 = [[NSStackView alloc] init];
+    row2.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row2.spacing = 8;
+
+    NSButton *btnDiag = [NSButton buttonWithTitle:L(@"Export Diagnostics", @"导出脱敏诊断")
+                                           target:self
+                                           action:@selector(onExportDiag:)];
+    btnDiag.bezelStyle = NSBezelStyleRounded;
+    [row2 addArrangedSubview:btnDiag];
+
     NSButton *btnAndroid = [NSButton buttonWithTitle:L(@"Reboot to Android", @"重启回 Android")
                                               target:self
                                               action:@selector(onRebootAndroid:)];
     btnAndroid.bezelStyle = NSBezelStyleRounded;
-    [row addArrangedSubview:btnAndroid];
-    [stack addArrangedSubview:row];
-
-    NSButton *btnDiag = [NSButton buttonWithTitle:L(@"Export Redacted Diagnostics", @"导出脱敏诊断包")
-                                           target:self
-                                           action:@selector(onExportDiag:)];
-    btnDiag.bezelStyle = NSBezelStyleRounded;
-    [stack addArrangedSubview:btnDiag];
+    [row2 addArrangedSubview:btnAndroid];
+    [stack addArrangedSubview:row2];
 
     self.popover = [[NSPopover alloc] init];
     self.popover.behavior = NSPopoverBehaviorTransient;
@@ -431,6 +454,16 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
     NSInteger idx = (m.dispRot == 90) ? 1 : (m.dispRot == 180) ? 2 : (m.dispRot == 270) ? 3 : 0;
     self.segRotate.selectedSegment = idx;
+
+    int tmode = 0;
+    size_t tsz = sizeof(tmode);
+    if (sysctlbyname("kern.tb321fu.touch_mode", &tmode, &tsz, NULL, 0) == 0) {
+        self.segTouchMode.selectedSegment = tmode ? 1 : 0;
+    }
+    NSString *gmPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/org.tb321fu.gamemode.state"];
+    NSString *gmState = [NSString stringWithContentsOfFile:gmPath encoding:NSUTF8StringEncoding error:nil];
+    BOOL gmOn = (gmState && [gmState containsString:@"active=1"]);
+    self.btnGameMode.title = gmOn ? L(@"Game Mode: ON", @"游戏模式: 开") : L(@"Game Mode: OFF", @"游戏模式: 关");
 }
 
 - (void)onStatusClick:(id)sender {
@@ -474,9 +507,19 @@ static OSStatus requestCleanRestartToAndroid(void) {
     });
 }
 
+- (void)onTouchModeChanged:(NSSegmentedControl *)seg {
+    NSString *mode = (seg.selectedSegment == 1) ? @"trackpad" : @"direct";
+    runHelperAsync(@"/private/var/ngpu/bin/tb321fu-touch-control", @[@"--mode", mode], nil);
+}
+
 - (void)onToggleOsk:(id)sender {
     (void)sender;
-    runHelperAsync(@"/private/var/ngpu/bin/tb321fu-osk", @[@"--toggle"], nil);
+    notify_post("org.tb321fu.liquidkbd.toggle");
+}
+
+- (void)onToggleGameMode:(id)sender {
+    (void)sender;
+    notify_post("org.tb321fu.gamemode.toggle");
 }
 
 - (void)onExportDiag:(id)sender {
@@ -547,22 +590,23 @@ static OSStatus requestCleanRestartToAndroid(void) {
     self.statusItem.button.action = @selector(onStatusClick:);
 
     NSNotificationCenter *wc = [[NSWorkspace sharedWorkspace] notificationCenter];
-    [wc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    NSOperationQueue *mq = [NSOperationQueue mainQueue];
+    [wc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:YES];
     }];
-    [wc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [wc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:YES];
     }];
-    [wc addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [wc addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:YES];
     }];
-    [wc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [wc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:NO];
     }];
-    [wc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [wc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:NO];
     }];
-    [wc addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [wc addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
         (void)n; [self setPausedState:NO];
     }];
 

@@ -82,6 +82,12 @@ extern volatile uint32_t tb321fu_screen_ups __attribute__((weak_import));
 extern volatile uint32_t tb321fu_screen_cancels __attribute__((weak_import));
 extern volatile uint32_t tb321fu_screen_max_fingers __attribute__((weak_import));
 extern volatile uint32_t tb321fu_screen_errors __attribute__((weak_import));
+extern volatile uint32_t tb321fu_touch_mode __attribute__((weak_import));
+extern volatile uint32_t tb321fu_touch_rot __attribute__((weak_import));
+extern void tb321fu_touch_set_mode(uint32_t mode) __attribute__((weak_import));
+extern void tb321fu_touch_set_rot(uint32_t deg) __attribute__((weak_import));
+extern bool tb321fu_touch_pop_action(uint32_t *seq, uint8_t *action, int16_t *arg) __attribute__((weak_import));
+extern unsigned tb321fu_touch_gesture_report(char *out, size_t cap) __attribute__((weak_import));
 
 // Adreno 750v2 GPU & Metal
 extern volatile uint32_t tb321fu_gpu_stage __attribute__((weak_import));
@@ -254,6 +260,7 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 	if (&tb321fu_adsp_report && used + 128 < sizeof(buf)) used += tb321fu_adsp_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_audio_report && used + 128 < sizeof(buf)) used += tb321fu_audio_report(buf + used, sizeof(buf) - used);
 	if (&tb321fu_battery_perf_report && used + 128 < sizeof(buf)) used += tb321fu_battery_perf_report(buf + used, sizeof(buf) - used);
+	if (&tb321fu_touch_gesture_report && used + 128 < sizeof(buf)) used += tb321fu_touch_gesture_report(buf + used, sizeof(buf) - used);
 	if (used + 256 < sizeof(buf)) {
 		uint32_t ds[8] = {};
 		if (&native_legacy_dpu_irq_stats) native_legacy_dpu_irq_stats(ds);
@@ -428,6 +435,70 @@ sysctl_tb321fu_build_id SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, kTb321fuBuildId, sizeof(kTb321fuBuildId));
 }
 
+static int
+sysctl_tb321fu_touch_mode SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (&tb321fu_touch_mode) ? static_cast<int>(__atomic_load_n(&tb321fu_touch_mode, __ATOMIC_ACQUIRE)) : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val != 0 && val != 1) return EINVAL;
+	if (&tb321fu_touch_set_mode) tb321fu_touch_set_mode(static_cast<uint32_t>(val));
+	return 0;
+}
+
+static int
+sysctl_tb321fu_touch_rot SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (&tb321fu_touch_rot) ? static_cast<int>(__atomic_load_n(&tb321fu_touch_rot, __ATOMIC_ACQUIRE)) : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val != 0 && val != 90 && val != 180 && val != 270) return EINVAL;
+	if (&tb321fu_touch_set_rot) tb321fu_touch_set_rot(static_cast<uint32_t>(val));
+	return 0;
+}
+
+static int
+sysctl_tb321fu_touch_action SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (!req->oldptr) {
+		// Size query: never pop/discard queued events.
+		req->oldidx = 48u;
+		return 0;
+	}
+	uint32_t seq = 0;
+	uint8_t act = 0;
+	int16_t arg = 0;
+	if (&tb321fu_touch_pop_action && tb321fu_touch_pop_action(&seq, &act, &arg)) {
+		char line[48];
+		const int n = snprintf(line, sizeof(line), "%u %u %d", seq, static_cast<unsigned>(act), static_cast<int>(arg));
+		return SYSCTL_OUT(req, line, (n > 0 && static_cast<size_t>(n) < sizeof(line)) ? static_cast<size_t>(n) + 1u : 1u);
+	}
+	static const char kEmpty[] = "0 0 0";
+	return SYSCTL_OUT(req, kEmpty, sizeof(kEmpty));
+}
+
+static int
+sysctl_tb321fu_touch_gestures SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	char line[256];
+	line[0] = '\0';
+	unsigned len = 0;
+	if (&tb321fu_touch_gesture_report) {
+		len = tb321fu_touch_gesture_report(line, sizeof(line));
+	}
+	return SYSCTL_OUT(req, line, len + 1u);
+}
+
 // Explicit dynamic CTLFLAG_OID2 nodes (no CTLFLAG_PERMANENT, as required by XNU 12377 sysctl_register_oid).
 static struct sysctl_oid_list tb321fu_children;
 static struct sysctl_oid tb321fu_node_oid;
@@ -437,6 +508,10 @@ static struct sysctl_oid tb321fu_control_oid;
 static struct sysctl_oid tb321fu_fb_preview_oid;
 static struct sysctl_oid tb321fu_lpm_oid;
 static struct sysctl_oid tb321fu_build_id_oid;
+static struct sysctl_oid tb321fu_touch_mode_oid;
+static struct sysctl_oid tb321fu_touch_rot_oid;
+static struct sysctl_oid tb321fu_touch_action_oid;
+static struct sysctl_oid tb321fu_touch_gestures_oid;
 
 }  // namespace
 
@@ -514,7 +589,7 @@ tb321fu_diag_sysctl_init(void)
 
 	tb321fu_lpm_oid.oid_parent = &tb321fu_children;
 	tb321fu_lpm_oid.oid_number = OID_AUTO;
-	tb321fu_lpm_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_lpm_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
 	tb321fu_lpm_oid.oid_name = "lpm";
 	tb321fu_lpm_oid.oid_handler = sysctl_tb321fu_lpm;
 	tb321fu_lpm_oid.oid_fmt = "I";
@@ -532,7 +607,47 @@ tb321fu_diag_sysctl_init(void)
 	tb321fu_build_id_oid.oid_version = SYSCTL_OID_VERSION;
 	sysctl_register_oid(&tb321fu_build_id_oid);
 
-	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id} (build=%s)\n",
+	tb321fu_touch_mode_oid.oid_parent = &tb321fu_children;
+	tb321fu_touch_mode_oid.oid_number = OID_AUTO;
+	tb321fu_touch_mode_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_touch_mode_oid.oid_name = "touch_mode";
+	tb321fu_touch_mode_oid.oid_handler = sysctl_tb321fu_touch_mode;
+	tb321fu_touch_mode_oid.oid_fmt = "I";
+	tb321fu_touch_mode_oid.oid_descr = "TB321FU touch mode (0=Direct Touch, 1=Trackpad)";
+	tb321fu_touch_mode_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_touch_mode_oid);
+
+	tb321fu_touch_rot_oid.oid_parent = &tb321fu_children;
+	tb321fu_touch_rot_oid.oid_number = OID_AUTO;
+	tb321fu_touch_rot_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_touch_rot_oid.oid_name = "touch_rot";
+	tb321fu_touch_rot_oid.oid_handler = sysctl_tb321fu_touch_rot;
+	tb321fu_touch_rot_oid.oid_fmt = "I";
+	tb321fu_touch_rot_oid.oid_descr = "TB321FU touch gesture display rotation (0/90/180/270)";
+	tb321fu_touch_rot_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_touch_rot_oid);
+
+	tb321fu_touch_action_oid.oid_parent = &tb321fu_children;
+	tb321fu_touch_action_oid.oid_number = OID_AUTO;
+	tb321fu_touch_action_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_OID2);
+	tb321fu_touch_action_oid.oid_name = "touch_action";
+	tb321fu_touch_action_oid.oid_handler = sysctl_tb321fu_touch_action;
+	tb321fu_touch_action_oid.oid_fmt = "A";
+	tb321fu_touch_action_oid.oid_descr = "TB321FU queued multi-finger gesture action pop";
+	tb321fu_touch_action_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_touch_action_oid);
+
+	tb321fu_touch_gestures_oid.oid_parent = &tb321fu_children;
+	tb321fu_touch_gestures_oid.oid_number = OID_AUTO;
+	tb321fu_touch_gestures_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+	tb321fu_touch_gestures_oid.oid_name = "touch_gestures";
+	tb321fu_touch_gestures_oid.oid_handler = sysctl_tb321fu_touch_gestures;
+	tb321fu_touch_gestures_oid.oid_fmt = "A";
+	tb321fu_touch_gestures_oid.oid_descr = "TB321FU multi-finger touch gesture telemetry";
+	tb321fu_touch_gestures_oid.oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(&tb321fu_touch_gestures_oid);
+
+	printf("[TB321FU-DIAG] registered kern.tb321fu.{telemetry_json,perf,control,fb_preview,lpm,build_id,touch_*} (build=%s)\n",
 	       kTb321fuBuildId);
 	tb321fu_thermal_start();
 	tb321fu_cpufreq_start();

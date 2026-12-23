@@ -828,6 +828,7 @@ extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=
 #include <IOKit/IOLocks.h>
 #include "Tb321fuTouchScreenHid.h"
 #include "Tb321fuTouchNative.h"
+#include "Tb321fuTouchGesture.h"
 
 extern "C" {
 volatile uint32_t tb321fu_screen_ready = 0;
@@ -838,6 +839,10 @@ volatile uint32_t tb321fu_screen_ups = 0;
 volatile uint32_t tb321fu_screen_cancels = 0;
 volatile uint32_t tb321fu_screen_max_fingers = 0;
 volatile uint32_t tb321fu_screen_errors = 0;
+volatile uint32_t tb321fu_touch_mode = 0;   // 0=Direct Touch, 1=Trackpad
+volatile uint32_t tb321fu_touch_rot = 0;    // 0/90/180/270 deg
+volatile uint32_t tb321fu_trackpad_ready = 0;
+volatile uint32_t tb321fu_trackpad_reports = 0;
 }
 
 // Native macOS 27.3 Direct Multi-Touch IOHIDDevice (Digitizer 0x0D / Touch Screen 0x04).
@@ -970,6 +975,142 @@ OSDefineMetaClassAndStructors(Tb321fuTouchScreenHID, IOHIDDevice)
 static Tb321fuTouchScreenHID *gTbScreen = nullptr;
 static IOLock *gTbScreenLock = nullptr;
 static tb321futouch::NativeRouter gTbScreenRouter;
+static tb321futouch::TbGestureEngine gTbGesture;
+static tb321futouch::TbTouchActionRing gTbActionRing;
+static tb321futouch::TbGestureOutput gTbGestureOut;
+
+// Dedicated Relative Trackpad IOHIDDevice (non-Apple VID/PID 0x1af4/0x5454) used in Trackpad Mode
+// (4-finger quick tap or kern.tb321fu.touch_mode=1) for smooth relative cursor, tap-click, tap-drag,
+// 2-finger smooth scroll + inertial coasting (0.998^ms), and right-click.
+class Tb321fuTouchTrackpadHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(Tb321fuTouchTrackpadHID)
+    IOWorkLoop *loop = nullptr;
+    IOTimerEventSource *inertiaTimer = nullptr;
+
+    static void inertiaTick(OSObject *owner, IOTimerEventSource *src) {
+        auto *self = OSDynamicCast(Tb321fuTouchTrackpadHID, owner);
+        if (!self || !gTbScreenLock) return;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const uint64_t nowMs = ns / 1000000ULL;
+
+        bool send = false, keepGoing = false;
+        int8_t wh = 0, pan = 0;
+        IOLockLock(gTbScreenLock);
+        if (gTbGesture.inertiaActive) {
+            send = gTbGesture.tickInertia(nowMs, gTbGestureOut);
+            wh = gTbGestureOut.wheel;
+            pan = gTbGestureOut.pan;
+            keepGoing = gTbGesture.inertiaActive;
+        }
+        IOLockUnlock(gTbScreenLock);
+
+        if (send) {
+            (void)self->sendRel(0u, 0, 0, wh, pan);
+        }
+        if (keepGoing && src) {
+            src->setTimeoutMS(8);
+        }
+    }
+
+    static IOReturn armInertiaAction(OSObject *owner, void *enableArg, void *, void *, void *) {
+        auto *self = OSDynamicCast(Tb321fuTouchTrackpadHID, owner);
+        if (!self || !self->inertiaTimer) return kIOReturnSuccess;
+        if (enableArg != nullptr) {
+            self->inertiaTimer->setTimeoutMS(8);
+        } else {
+            self->inertiaTimer->cancelTimeout();
+        }
+        return kIOReturnSuccess;
+    }
+
+public:
+    IOWorkLoop *getWorkLoop() const override { return loop; }
+    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+    OSString *newProductString() const override { return OSString::withCString("TB321FU Touch Trackpad"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(tb321futouch::kScreenVendorId, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x5454u, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x54425450u, 32); }
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        if (!out) return kIOReturnBadArgument;
+        static const uint8_t bytes[] = {
+            0x05,0x01, 0x09,0x02, 0xa1,0x01, 0x85,0x01, // Generic Desktop / Mouse, Report ID 1
+            0x09,0x01, 0xa1,0x00,                       // Pointer
+            0x05,0x09, 0x19,0x01, 0x29,0x03,            // Buttons 1..3
+            0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x03, 0x81,0x02,
+            0x75,0x05, 0x95,0x01, 0x81,0x03,            // 5-bit padding
+            0x05,0x01, 0x09,0x30, 0x09,0x31,            // Relative X, Y (int16)
+            0x16,0x01,0x80, 0x26,0xff,0x7f, 0x75,0x10, 0x95,0x02, 0x81,0x06,
+            0x09,0x38, 0x15,0x81, 0x25,0x7f, 0x75,0x08, 0x95,0x01, 0x81,0x06, // Relative Wheel
+            0x05,0x0c, 0x0a,0x38,0x02, 0x15,0x81, 0x25,0x7f, 0x75,0x08, 0x95,0x01, 0x81,0x06, // Relative AC Pan
+            0xc0, 0xc0
+        };
+        *out = IOBufferMemoryDescriptor::withBytes(bytes, sizeof(bytes), kIODirectionNone);
+        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+
+    bool start(IOService *provider) override {
+        loop = IOWorkLoop::workLoop();
+        if (!loop) return false;
+        setProperty("Built-In", kOSBooleanTrue);
+        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+        setProperty("PrimaryUsagePage", (unsigned long long)0x01, 32);
+        setProperty("PrimaryUsage", (unsigned long long)0x02, 32);
+        if (!IOHIDDevice::start(provider)) return false;
+        inertiaTimer = IOTimerEventSource::timerEventSource(this, &Tb321fuTouchTrackpadHID::inertiaTick);
+        if (inertiaTimer && loop->addEventSource(inertiaTimer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(inertiaTimer);
+        }
+        return true;
+    }
+
+    void stop(IOService *provider) override {
+        if (inertiaTimer) {
+            inertiaTimer->cancelTimeout();
+            if (loop) loop->removeEventSource(inertiaTimer);
+            OSSafeReleaseNULL(inertiaTimer);
+        }
+        IOHIDDevice::stop(provider);
+    }
+
+    void free() override {
+        OSSafeReleaseNULL(inertiaTimer);
+        OSSafeReleaseNULL(loop);
+        IOHIDDevice::free();
+    }
+
+    void setInertiaArmed(bool on) {
+        if (loop && inertiaTimer) {
+            loop->runAction(&Tb321fuTouchTrackpadHID::armInertiaAction, this,
+                            on ? reinterpret_cast<void *>(1) : nullptr);
+        }
+    }
+
+    IOReturn sendRel(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel, int8_t pan) {
+        const uint16_t ux = static_cast<uint16_t>(dx);
+        const uint16_t uy = static_cast<uint16_t>(dy);
+        const uint8_t report[8] = {
+            1u, buttons,
+            static_cast<uint8_t>(ux & 0xffu), static_cast<uint8_t>(ux >> 8),
+            static_cast<uint8_t>(uy & 0xffu), static_cast<uint8_t>(uy >> 8),
+            static_cast<uint8_t>(wheel), static_cast<uint8_t>(pan)
+        };
+        auto *desc = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+        if (!desc) return kIOReturnNoMemory;
+        const IOReturn rc = handleReport(desc, kIOHIDReportTypeInput, 0);
+        desc->release();
+        if (rc == kIOReturnSuccess) {
+            __atomic_fetch_add(&tb321fu_trackpad_reports, 1u, __ATOMIC_RELAXED);
+        }
+        return rc;
+    }
+};
+OSDefineMetaClassAndStructors(Tb321fuTouchTrackpadHID, IOHIDDevice)
+
+static Tb321fuTouchTrackpadHID *gTbTrackpad = nullptr;
+static bool gTbInertiaArmed = false;
 
 // Dedicated Mouse-only absolute pointer IOHIDDevice for macOS 27.3 Aqua desktop UX (fallback via touch-native=0):
 //   - 1-finger tap / drag: cursor warp + Left Click / Drag (Button 1)
@@ -1096,12 +1237,31 @@ extern "C" IOService *tb321fu_touch_screen_start(IOService *provider) {
     tb321fu_ensure_system_wake(provider);
     if (!gTbScreenLock) gTbScreenLock = IOLockAlloc();
     if (!gTbScreenLock) return nullptr;
+
+    // Also start dedicated relative Trackpad HID service alongside Direct Touch Screen.
+    if (!__atomic_load_n(&gTbTrackpad, __ATOMIC_ACQUIRE)) {
+        auto *tp = new Tb321fuTouchTrackpadHID;
+        if (tp) {
+            bool tpAtt = tp->init() && tp->attach(provider);
+            if (tpAtt && tp->start(provider)) {
+                __atomic_store_n(&gTbTrackpad, tp, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb321fu_trackpad_ready, 1u, __ATOMIC_RELEASE);
+            } else {
+                if (tpAtt) tp->detach(provider);
+                tp->release();
+            }
+        }
+    }
+
     auto *dev = new Tb321fuTouchScreenHID;
     if (!dev) return nullptr;
     bool att = dev->init() && dev->attach(provider);
     if (att && dev->start(provider)) {
         IOLockLock(gTbScreenLock);
         tb321futouch::nativeReset(gTbScreenRouter);
+        gTbGesture.reset(__atomic_load_n(&tb321fu_touch_mode, __ATOMIC_ACQUIRE),
+                         __atomic_load_n(&tb321fu_touch_rot, __ATOMIC_ACQUIRE));
+        gTbActionRing.reset();
         IOLockUnlock(gTbScreenLock);
         __atomic_store_n(&gTbScreen, dev, __ATOMIC_RELEASE);
         __atomic_store_n(&tb321fu_screen_ready, 1u, __ATOMIC_RELEASE);
@@ -1112,28 +1272,188 @@ extern "C" IOService *tb321fu_touch_screen_start(IOService *provider) {
     return nullptr;
 }
 
+extern "C" void tb321fu_touch_screen_cancel(void);
+
+extern "C" void tb321fu_touch_set_mode(uint32_t mode) {
+    const uint32_t m = (mode != 0u) ? tb321futouch::TB_TOUCH_MODE_TRACKPAD : tb321futouch::TB_TOUCH_MODE_DIRECT;
+    bool needBtnRelease = false;
+    bool disarmInertia = false;
+    tb321futouch::NativeOut cancelOut = {};
+    uint32_t cancels = 0;
+    if (gTbScreenLock) {
+        IOLockLock(gTbScreenLock);
+        __atomic_store_n(&tb321fu_touch_mode, m, __ATOMIC_RELEASE);
+        if (m == tb321futouch::TB_TOUCH_MODE_TRACKPAD && gTbGesture.screenActive) {
+            tb321futouch::nativeCancel(gTbScreenRouter, cancelOut);
+            cancels = gTbScreenRouter.cancels;
+            gTbGesture.screenActive = false;
+        }
+        needBtnRelease = gTbGesture.setMode(m);
+        if (m != tb321futouch::TB_TOUCH_MODE_TRACKPAD && gTbInertiaArmed) {
+            gTbInertiaArmed = false;
+            disarmInertia = true;
+        }
+        IOLockUnlock(gTbScreenLock);
+    } else {
+        __atomic_store_n(&tb321fu_touch_mode, m, __ATOMIC_RELEASE);
+    }
+    if (auto *tp = __atomic_load_n(&gTbTrackpad, __ATOMIC_ACQUIRE)) {
+        if (needBtnRelease) (void)tp->sendRel(0u, 0, 0, 0, 0);
+        if (disarmInertia) tp->setInertiaArmed(false);
+    }
+    if (cancelOut.count > 0) {
+        if (auto *dev = __atomic_load_n(&gTbScreen, __ATOMIC_ACQUIRE)) {
+            for (unsigned r = 0; r < cancelOut.count; ++r) {
+                if (dev->sendNativeReport(cancelOut.report[r]) == kIOReturnSuccess) {
+                    __atomic_fetch_add(&tb321fu_screen_reports, 1u, __ATOMIC_RELAXED);
+                } else {
+                    __atomic_fetch_add(&tb321fu_screen_errors, 1u, __ATOMIC_RELAXED);
+                }
+            }
+            __atomic_store_n(&tb321fu_screen_cancels, cancels, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+extern "C" void tb321fu_touch_set_rot(uint32_t deg) {
+    if (deg != 0u && deg != 90u && deg != 180u && deg != 270u) return;
+    __atomic_store_n(&tb321fu_touch_rot, deg, __ATOMIC_RELEASE);
+    if (gTbScreenLock) {
+        IOLockLock(gTbScreenLock);
+        gTbGesture.setRotation(deg);
+        IOLockUnlock(gTbScreenLock);
+    }
+}
+
+extern "C" bool tb321fu_touch_pop_action(uint32_t *seq, uint8_t *action, int16_t *arg) {
+    if (!gTbScreenLock) return false;
+    tb321futouch::TbTouchActionEvent ev = {};
+    IOLockLock(gTbScreenLock);
+    const bool ok = gTbActionRing.pop(ev);
+    IOLockUnlock(gTbScreenLock);
+    if (!ok) return false;
+    if (seq) *seq = ev.seq;
+    if (action) *action = ev.action;
+    if (arg) *arg = ev.arg;
+    return true;
+}
+
+extern "C" unsigned tb321fu_touch_gesture_report(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    tb321futouch::TbGestureStats st = {};
+    uint32_t pending = 0;
+    uint32_t mode = __atomic_load_n(&tb321fu_touch_mode, __ATOMIC_ACQUIRE);
+    uint32_t rot = __atomic_load_n(&tb321fu_touch_rot, __ATOMIC_ACQUIRE);
+    if (gTbScreenLock) {
+        IOLockLock(gTbScreenLock);
+        st = gTbGesture.stats;
+        pending = gTbActionRing.pending();
+        IOLockUnlock(gTbScreenLock);
+    }
+    const int n = snprintf(out, cap,
+        "TB321FU touch-gesture: mode=%u(%s) rot=%u tp_ready=%u tp_rep=%u "
+        "frames=%u sw=%u osk=%u g3=%u g4=%u pinch=%u tap=%u rclk=%u drag=%u scr=%u iner=%u bezel=%u q=%u\n",
+        mode, mode ? "trackpad" : "direct", rot,
+        __atomic_load_n(&tb321fu_trackpad_ready, __ATOMIC_RELAXED),
+        __atomic_load_n(&tb321fu_trackpad_reports, __ATOMIC_RELAXED),
+        st.frames, st.modeSwitches, st.oskToggles, st.gestures3f, st.gestures4f,
+        st.pinches, st.tapClicks, st.rightClicks, st.tapDrags, st.scrollTicks,
+        st.inertiaTicks, st.bezelRejected, pending);
+    if (n <= 0) return 0;
+    return static_cast<size_t>(n) >= cap ? static_cast<unsigned>(cap - 1u) : static_cast<unsigned>(n);
+}
+
 extern "C" void tb321fu_touch_screen_frame(unsigned count, const int *ids, const int *xs, const int *ys,
                                            unsigned maxX, unsigned maxY) {
     auto *dev = __atomic_load_n(&gTbScreen, __ATOMIC_ACQUIRE);
     if (!dev || !gTbScreenLock || !maxX || !maxY) return;
-    tb321futouch::NativeContact nc[tb321futouch::kScreenSlots] = {};
-    const unsigned n = count > tb321futouch::kScreenSlots ? tb321futouch::kScreenSlots : count;
+    auto *tp = __atomic_load_n(&gTbTrackpad, __ATOMIC_ACQUIRE);
+
+    tb321futouch::TbGestureContact gc[tb321futouch::TbGestureEngine::kMaxSlots] = {};
+    const unsigned n = count > tb321futouch::TbGestureEngine::kMaxSlots
+        ? tb321futouch::TbGestureEngine::kMaxSlots : count;
     for (unsigned i = 0; i < n; ++i) {
-        nc[i].id = static_cast<uint8_t>(ids[i] & 0xff);
-        nc[i].palm = false;
-        nc[i].x = xs[i];
-        nc[i].y = ys[i];
+        gc[i].id = static_cast<uint8_t>(ids[i] & 0xff);
+        gc[i].x = xs[i];
+        gc[i].y = ys[i];
     }
-    tb321futouch::NativeOut out;
+
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ULL;
+
+    bool passToScreen = false, cancelScreen = false, sendRel = false;
+    bool inertiaChanged = false, armInertia = false;
+    uint8_t relBtns = 0, clickPulse = 0;
+    int16_t relDx = 0, relDy = 0;
+    int8_t relWh = 0, relPan = 0;
+    unsigned filtCount = 0;
+    tb321futouch::NativeContact nc[tb321futouch::kScreenSlots] = {};
+
     IOLockLock(gTbScreenLock);
-    // screenScale divides by (size - 1); pass maxX + 1 and maxY + 1 so 0..maxX maps cleanly to 0..32767.
-    tb321futouch::nativeUpdate(gTbScreenRouter, nc, n, static_cast<int32_t>(maxX + 1u),
-                               static_cast<int32_t>(maxY + 1u), out);
-    const uint32_t downs = gTbScreenRouter.downs;
-    const uint32_t ups = gTbScreenRouter.ups;
-    const uint32_t cancels = gTbScreenRouter.cancels;
-    const uint32_t maxF = gTbScreenRouter.maxFingers;
+    gTbGesture.setRotation(__atomic_load_n(&tb321fu_touch_rot, __ATOMIC_ACQUIRE));
+    gTbGesture.update(gc, n, static_cast<int32_t>(maxX), static_cast<int32_t>(maxY), nowMs, gTbGestureOut);
+
+    if (gTbGestureOut.action != tb321futouch::TB_ACT_NONE) {
+        gTbActionRing.push(gTbGestureOut.action, gTbGestureOut.actionArg);
+        if (gTbGestureOut.action == tb321futouch::TB_ACT_MODE_DIRECT ||
+            gTbGestureOut.action == tb321futouch::TB_ACT_MODE_TRACKPAD) {
+            __atomic_store_n(&tb321fu_touch_mode, gTbGesture.mode, __ATOMIC_RELEASE);
+        }
+    }
+
+    passToScreen = gTbGestureOut.passToScreen;
+    cancelScreen = gTbGestureOut.cancelScreen;
+    sendRel = gTbGestureOut.sendRel;
+    relBtns = gTbGestureOut.buttons;
+    clickPulse = gTbGestureOut.clickPulseBtn;
+    relDx = gTbGestureOut.relDx;
+    relDy = gTbGestureOut.relDy;
+    relWh = gTbGestureOut.wheel;
+    relPan = gTbGestureOut.pan;
+    armInertia = gTbGesture.inertiaActive;
+    if (armInertia != gTbInertiaArmed) {
+        gTbInertiaArmed = armInertia;
+        inertiaChanged = true;
+    }
+
+    filtCount = gTbGestureOut.filteredCount > tb321futouch::kScreenSlots
+        ? tb321futouch::kScreenSlots : gTbGestureOut.filteredCount;
+    for (unsigned i = 0; i < filtCount; ++i) {
+        nc[i].id = static_cast<uint8_t>(gTbGestureOut.filteredIds[i] & 0xff);
+        nc[i].palm = false;
+        nc[i].x = gTbGestureOut.filteredXs[i];
+        nc[i].y = gTbGestureOut.filteredYs[i];
+    }
+
+    tb321futouch::NativeOut out = {};
+    uint32_t downs = 0, ups = 0, cancels = 0, maxF = 0;
+    if (cancelScreen) {
+        tb321futouch::nativeCancel(gTbScreenRouter, out);
+        cancels = gTbScreenRouter.cancels;
+    } else if (passToScreen) {
+        // screenScale divides by (size - 1); pass maxX + 1 and maxY + 1 so 0..maxX maps cleanly to 0..32767.
+        tb321futouch::nativeUpdate(gTbScreenRouter, nc, filtCount, static_cast<int32_t>(maxX + 1u),
+                                   static_cast<int32_t>(maxY + 1u), out);
+        downs = gTbScreenRouter.downs;
+        ups = gTbScreenRouter.ups;
+        cancels = gTbScreenRouter.cancels;
+        maxF = gTbScreenRouter.maxFingers;
+    }
     IOLockUnlock(gTbScreenLock);
+
+    if (tp) {
+        if (sendRel) {
+            if (clickPulse != 0u) {
+                (void)tp->sendRel(clickPulse, 0, 0, 0, 0);
+                IODelay(200);
+                (void)tp->sendRel(0u, 0, 0, 0, 0);
+            } else {
+                (void)tp->sendRel(relBtns, relDx, relDy, relWh, relPan);
+            }
+        }
+        if (inertiaChanged) tp->setInertiaArmed(armInertia);
+    }
 
     for (unsigned r = 0; r < out.count; ++r) {
         if (dev->sendNativeReport(out.report[r]) == kIOReturnSuccess) {
@@ -1142,20 +1462,35 @@ extern "C" void tb321fu_touch_screen_frame(unsigned count, const int *ids, const
             __atomic_fetch_add(&tb321fu_screen_errors, 1u, __ATOMIC_RELAXED);
         }
     }
-    __atomic_store_n(&tb321fu_screen_downs, downs, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb321fu_screen_ups, ups, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb321fu_screen_cancels, cancels, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb321fu_screen_max_fingers, maxF, __ATOMIC_RELAXED);
+    if (passToScreen) {
+        __atomic_store_n(&tb321fu_screen_downs, downs, __ATOMIC_RELAXED);
+        __atomic_store_n(&tb321fu_screen_ups, ups, __ATOMIC_RELAXED);
+        __atomic_store_n(&tb321fu_screen_cancels, cancels, __ATOMIC_RELAXED);
+        __atomic_store_n(&tb321fu_screen_max_fingers, maxF, __ATOMIC_RELAXED);
+    } else if (cancelScreen) {
+        __atomic_store_n(&tb321fu_screen_cancels, cancels, __ATOMIC_RELAXED);
+    }
 }
 
 extern "C" void tb321fu_touch_screen_cancel(void) {
     auto *dev = __atomic_load_n(&gTbScreen, __ATOMIC_ACQUIRE);
     if (!dev || !gTbScreenLock) return;
     tb321futouch::NativeOut out;
+    bool needBtnRelease = false;
+    bool disarmInertia = false;
     IOLockLock(gTbScreenLock);
+    needBtnRelease = gTbGesture.resetContacts();
+    if (gTbInertiaArmed) {
+        gTbInertiaArmed = false;
+        disarmInertia = true;
+    }
     tb321futouch::nativeCancel(gTbScreenRouter, out);
     const uint32_t cancels = gTbScreenRouter.cancels;
     IOLockUnlock(gTbScreenLock);
+    if (auto *tp = __atomic_load_n(&gTbTrackpad, __ATOMIC_ACQUIRE)) {
+        if (needBtnRelease) (void)tp->sendRel(0u, 0, 0, 0, 0);
+        if (disarmInertia) tp->setInertiaArmed(false);
+    }
     for (unsigned r = 0; r < out.count; ++r) {
         if (dev->sendNativeReport(out.report[r]) == kIOReturnSuccess) {
             __atomic_fetch_add(&tb321fu_screen_reports, 1u, __ATOMIC_RELAXED);

@@ -151,6 +151,12 @@ static bool mpCanRotate(id display) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(display, gMp.can) ? true : false;
 }
 
+static void syncKernelTouchRot(int degrees) {
+    if (!validDegrees(degrees)) return;
+    int val = degrees;
+    (void)sysctlbyname("kern.tb321fu.touch_rot", NULL, NULL, &val, sizeof(val));
+}
+
 static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap) {
     if (!gMp.ready) {
         snprintf(why, cap, "%s", gMp.why);
@@ -169,13 +175,16 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
     // Poll readback briefly to confirm WindowServer committed the orientation.
     for (int i = 0; i < 20; ++i) {
         if (degreesShown(d) == degrees) {
+            syncKernelTouchRot(degrees);
             snprintf(why, cap, "applied=%d", degrees);
             return 1;
         }
         usleep(50000);
     }
-    snprintf(why, cap, "requested=%d shown=%d", degrees, degreesShown(d));
-    return degreesShown(d) == degrees ? 1 : 0;
+    int finalShown = degreesShown(d);
+    if (finalShown == degrees) syncKernelTouchRot(degrees);
+    snprintf(why, cap, "requested=%d shown=%d", degrees, finalShown);
+    return finalShown == degrees ? 1 : 0;
 }
 
 static int readPrefTargetDegrees(bool *hasPref) {
@@ -209,6 +218,7 @@ static void syncOrientation(const char *trigger) {
     int target = readPrefTargetDegrees(&hasPref);
     int cur = degreesShown(d);
     if (cur == target) {
+        syncKernelTouchRot(cur);
         note("trigger=%s display=%#x already=%d (pref=%d)", trigger, d, cur, hasPref ? 1 : 0);
         return;
     }

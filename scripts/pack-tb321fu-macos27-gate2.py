@@ -516,6 +516,10 @@ def main() -> None:
         diagd_token = args.diagd_token.strip() or secrets.token_hex(16)
         tok_path = OUT_DIR / f"tb321fu_macos27_{args.tag}_diagd.token"
         tok_path.parent.mkdir(parents=True, exist_ok=True)
+        if tok_path.is_file():
+            prev_path = tok_path.with_name(f"{tok_path.name}.prev.{os.getpid()}")
+            shutil.copyfile(tok_path, prev_path)
+            os.chmod(prev_path, 0o600)
         tok_path.write_text(diagd_token + "\n")
         os.chmod(tok_path, 0o600)
         print(f"[DEV] tb321fu-diagd enabled (token saved to {tok_path}, mode 0600)")
@@ -580,7 +584,7 @@ def main() -> None:
     if AUDIO_HAL_STAGE.is_dir():
         add_dir_entries(entries, "Library/Audio/Plug-Ins/HAL/ShengAudio.driver", AUDIO_HAL_STAGE)
     if UX_STAGE.is_dir():
-        for sub in ("bin", "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Displays", "Applications", "video-plugins"):
+        for sub in ("bin", "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Displays", "Applications", "video-plugins", "security-plugins"):
             if (UX_STAGE / sub).is_dir():
                 add_dir_entries(entries, sub, UX_STAGE / sub)
 
