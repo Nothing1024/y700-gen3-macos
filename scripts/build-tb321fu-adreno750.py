@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build TB321FU SM8650 Adreno 750v2 (0x43051401) GPU + GMU + HWSCHED + AGXAccelerator archive.
 
 Produces build/adreno740/libAdreno740.a containing:
@@ -27,14 +28,16 @@ WORK = ROOT / "build/tb321fu-adreno750"
 OUT.mkdir(parents=True, exist_ok=True)
 WORK.mkdir(parents=True, exist_ok=True)
 
-UNIXNU_CORE = Path("/Users/nothing/Y700刷机资料库/unixnu/refs/UniXNU")
-QVANISE = Path("/Users/nothing/Y700刷机资料库/unixnu/refs/UniXNU-qvanise/kernel")
+DEVICE_DIR = Path(os.environ.get("UNIXNU_DEVICE", str(ROOT))).resolve()
+WORKSPACE_DIR = DEVICE_DIR.parent
+UNIXNU_CORE = WORKSPACE_DIR / "refs/UniXNU"
+QVANISE = WORKSPACE_DIR / "refs/UniXNU-qvanise/kernel"
 if not (QVANISE / "gmu/clock/Nt01GmuResources.cpp").is_file():
     raise SystemExit(f"Missing qvanise reference tree at {QVANISE}")
 
 GPU_GEN = ROOT / "kits/tb321fu/gpu_gen"
 if not (GPU_GEN / "FirmwareBytes.inc").is_file():
-    GPU_GEN = Path("/Users/nothing/Y700刷机资料库/unixnu/UniXNU-tb321fu/package/gpu_gen")
+    GPU_GEN = DEVICE_DIR / "package/gpu_gen"
 if not (GPU_GEN / "FirmwareBytes.inc").is_file():
     raise SystemExit("Missing gpu_gen/FirmwareBytes.inc — run stage-tb321fu-adreno-fw.py first")
 
@@ -157,7 +160,7 @@ def prepare_tb321fu_gmu_overrides() -> Path:
     shutil.copy2(QVANISE / "gmu/nt01-staged-tables.h", ov / "nt01-staged-tables.h")
     shutil.copy2(QVANISE / "gmu/gfx-route-incoming.inc", ov / "gfx-route-incoming.inc")
 
-    # 0) Read-only Adreno SMMU handoff on HA24ZP0J. No global control writes.
+    # 0) Read-only Adreno SMMU handoff on TB321FU. No global control writes.
     gr = ov / "gfx-route-incoming.inc"
     if hashlib.sha256(gr.read_bytes()).hexdigest()!='ec8a3a81ff174c32859d78199ec4027d301440b751110e112e1d008a52994866':
         raise SystemExit('Review the incoming Adreno SMMU route')
@@ -1563,7 +1566,7 @@ def build_staged_accelerator(cxx_rec: Path) -> list[Path]:
         raise SystemExit(f"Unexpected {base} imports: {sorted(extra)}")
 
     asm = WORK / "ioaccelerator-bindings.S"
-    sdk = Path("/Users/nothing/Y700刷机资料库/unixnu/clt-ios-toolchain/iPhoneOS.sdk")
+    sdk = Path(os.environ.get("UNIXNU_IOS_SDKROOT", str(WORKSPACE_DIR / "clt-ios-toolchain/iPhoneOS.sdk")))
     try:
         sdk = Path(subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip())
     except Exception:

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB321FU (SM8650P) PMK8550 Hardware RTC Driver (strictly Read-Only SPMI v7 Observer).
 //
-// Verified hardware bases from live HA24ZP0J live.dts & Tb321fuButtons.cpp:
+// Verified hardware bases from TB321FU live.dts & Tb321fuButtons.cpp:
 //   - SPMI PMIC Arbiter v7: core=0x0c400000 (APID map @ +0x2000), cnfg=0x0c42d000, obsrvr=0x0c440000 (stride 0x20, EE=0)
 //   - PMK8550 rtc@6100 (PPID 0x061): reg 0x46 RTC_EN (bit 7), reg 0x48..0x4b 32-bit LE hardware seconds.
 //

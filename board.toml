@@ -47,7 +47,7 @@ source = "device:dts/tb321fu.dts"
 include_dirs = ["soc:dts"]
 
 [firmware]
-# Verified on live HA24ZP0J (Stage 1A):
+# Verified on live TB321FU (Stage 1A):
 #   ABL kernel PA: 0xA8000000, ABL FDT PA: 0xB7408000 (0xFA000),
 #   UEFI_FD: 0xA7100000 (3 MiB), UEFI_Stack: 0xA760D000 (256 KiB),
 #   Display_Reserved: 0xD5100000 (0x2B00000, 1600x2560 BGRA32).
