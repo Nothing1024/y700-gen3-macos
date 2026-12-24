@@ -7,7 +7,34 @@
 > - 本项目同时支持 **纯内存零写盘引导（`fastboot boot`）** 与 **已真机冷启验通的单分区 `boot_<slot>` 脱线免电脑双系统**（3 秒可视化菜单 + AVB 1.0 签名，保留原厂 `recovery_<slot>`、Magisk `init_boot_<slot>` 与关机充电，配合独立 `sda17` 持久化 APFS Data 卷）。动手前请务必阅读 **[持久化刷入、双系统与扩容指南](docs/INSTALL_AND_PERSISTENCE.md)** 并提前备份全盘 GPT、身份分区及原厂引导分区。
 > - 本仓库 **不包含** 任何 Qualcomm / Lenovo 专有固件二进制（`.bin` / `.mbn` / `.fw` / `.tlv` / `FirmwareBytes.inc` / `Nt01ZapImage.h`），也 **不包含** 任何 Apple macOS IPSW 镜像。用户须从自有设备合法提取固件（参见 [`proprietary-files.txt`](proprietary-files.txt)）。
 
-**核心文档**：[持久化刷入与双系统教程](docs/INSTALL_AND_PERSISTENCE.md) · [`26C62` 无损升级就绪清单](docs/wave5c-26c62-readiness.md) · [专有固件清单](proprietary-files.txt)
+**核心文档导航**：
+[从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [纯内存启动 (`fastboot boot`)](docs/BOOT_GUIDE.md) · [持久化免电脑双系统](docs/DUALBOOT_GUIDE.md) · [存量无损升级](docs/UPGRADE_GUIDE.md) · [安全红线 / FAQ / 救砖](docs/FAQ_AND_RECOVERY.md) · [踩坑与防重犯清单](docs/LESSONS_LEARNED.md) · [AI 引导规范 (`AGENTS.md`)](AGENTS.md) · [`26C62` 升级就绪清单](docs/wave5c-26c62-readiness.md) · [专有固件清单](proprietary-files.txt)
+
+---
+
+## 快速选型：纯 `fastboot boot` 还是持久化双系统？
+
+无论是**纯内存零写盘启动**还是**持久化免电脑双系统**，都需要先一次性完成 `0 → 1` 建盘（备份 + 划出独立 `sda17` 分区 + 写入系统卷 + 首次初始化 APFS Data 卷），之后二选一：
+
+| 阶段 / 路线 | 核心做法 | 纯 `boot` 用户 | 持久化双系统用户 | 详细教程 |
+|---|---|:---:|:---:|---|
+| **阶段 0–1：`0 → 1` 建盘** | 全量备份 + 划出 `sda17`（默认 32G / 实测可扩至 150G）+ 写 `userdata-root.img` + 首次 `*_initdata.img` | **必做（一次）** | **必做（一次）** | [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) |
+| **路线 A：纯 `fastboot boot`** | 每次 `boot-tb321fu-macos.sh --image *_live.img` 拉起；原厂 `boot_<slot>` 0 改动、重启回安卓 | **日常使用** | 首次验稳必走 | [BOOT_GUIDE.md](docs/BOOT_GUIDE.md) |
+| **路线 B：持久化双系统** | 刷入 96 MiB AVB 1.0 `boot_<slot>` + **首启一次 Android 锁槽**；拔线 3 秒菜单切换 | 不需要 | **日常使用** | [DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md) |
+| **路线 C：存量无损升级** | 更新 `*_live.img` / `boot_<slot>` 或 `--preserve-data` 写系统卷（100% 保留 Data） | 按需升级 | 按需升级 | [UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md) |
+
+### AI Agent 一句话自动引导
+
+本仓库内置面向 AI 编程助手的硬红线规范 **[AGENTS.md](AGENTS.md)**（只读体检先行、强制 `-s <SERIAL>`、严禁碰身份分区 / `recovery_<slot>` / `erase misc`）。用 **Claude Code / Codex / Cursor / Antigravity** 打开本仓库，直接发送以下任意一句即可按安全门禁带跑：
+
+- **① 全新从零装机（`0 → 1`）**：
+  > 请严格阅读并遵守 `AGENTS.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `python3 scripts/check-tb321fu-prereqs.py` 只读体检我这台 Y700 三代 (`TB321FU`) 还缺少哪些前置条件，带我完成全量只读备份、划分 `sda17`、固件提取、源码构建、12 项护栏写入系统卷和首次 `--init-data-confirm` 初始化（所有写盘步骤必须先展示变更清单与回滚命令并经我确认）。
+- **② 日常纯内存零写盘启动（`fastboot boot`）**：
+  > 请严格遵守 `AGENTS.md` 与 `docs/BOOT_GUIDE.md`，先运行 `python3 scripts/check-tb321fu-prereqs.py` 只读自检，再通过 `bash scripts/boot-tb321fu-macos.sh` 纯内存零写盘启动我的发行版 `*_live.img`（严禁 `flash`、严禁使用 `initdata`）。
+- **③ 部署持久化免电脑双系统（单分区 `boot_<slot>` + AVB 1.0）**：
+  > 请严格遵守 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，核验原厂 `boot_<slot>` 与身份分区备份后，打包发行版 96 MiB AVB 1.0 双系统镜像，先用纯内存双路测试验通，经我确认后仅刷写活动槽 `boot_<slot>`，并带我首启一次 Android 永久锁定 `slot-successful=yes`。
+- **④ 存量无损升级（100% 保留个人数据）**：
+  > 请严格遵守 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`（严禁 `*_initdata.img` 与 `--wipe-data`），同步最新源码重编内核与 UX 套件，更新我的发行版 `*_live.img` 或持久化 `boot_<slot>`（刷后锁槽），如需升级系统卷仅使用 `stream-tb321fu-sda17-root.py --preserve-data`。
 
 ---
 
@@ -108,8 +135,10 @@
 
 ```text
 y700-gen3-macos/
+├── AGENTS.md                          # AI Agent 与贡献者安全红线、验证门禁与 5 种标准引导工作流
 ├── board.toml                         # UniXNU schema v2 板级配置（默认 macOS 27.3 26C5035r）
 ├── configs/tb321fu_macos_defconfig    # arm64e 4K 内核 defconfig
+├── docs/                              # 分层用户教程与技术文档（0→1 装机 / 纯 boot / 双系统 / 无损升级 / FAQ救砖 / 踩坑清单）
 ├── dts/tb321fu.dts                    # TB321FU 设备树（实机 DTB/iomem 核验）
 ├── feeds.toml / unixnu.lock           # 上游 SoC 与开源依赖锁版本
 ├── local.toml.example                 # 本地 UniXNU 工作区覆盖模板（复制为 local.toml）
@@ -122,7 +151,7 @@ y700-gen3-macos/
 │   ├── iris33/                        # QcomIris 编解码修复补丁
 │   ├── shengufs-tb321fu-dualboot-zerocopy.patch  # ShengUfs sda17 硬锁 + 双系统安全补丁
 │   └── xnu/                           # ArmCpu / GPU SMMU 交接 / WCN 只读查询辅助补丁
-├── scripts/                           # 内核归档构建、Metal2Adreno 构建、固件打包、Gate-1/2 镜像组装与验证脚本
+├── scripts/                           # 内核构建、NativeMetal/M2A 构建、固件/传感器暂存、只读体检、防呆纯 boot、12 项护栏刷盘与 AVB 双系统打包脚本
 │   ├── *-26C5035r.json                # macOS 27.3 26C5035r 符号/类 ABI 夹具
 │   └── policies/macos-27.3-26C5035r/  # VerifiedRoot 公开公钥锚点（VROOTKEY）与三窗口签名头
 └── tools/                             # 用户态工具与守护进程（diagd / bench / rotated / osk / status / thermald / video-service / wifi-kick / persist / bt-probe / apfs_boot_util）
@@ -187,26 +216,29 @@ env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi
 env -u SDKROOT python3 tools/tb321fu-diagd/build.py .cache/tb321fu-diagd-stage
 ```
 
-### 4. 写入独立分区、纯内存引导与存储扩容
+### 4. 写入独立分区、纯内存引导、持久化双系统与存储扩容
 
-详细备份、防变砖红线、GKI Boot v4 `recovery_<slot>` 实机限制与已验证的 `sda17` 150 GiB 扩容步骤请务必阅读 **[docs/INSTALL_AND_PERSISTENCE.md](docs/INSTALL_AND_PERSISTENCE.md)**。
+完整分步教程、安全红线与救砖恢复请按阶段直达：
+- 全新从零装机（含备份、`sda17` 32G/150G 划区与首次建盘）：**[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)**
+- 日常零写盘纯内存启动（`fastboot boot`）：**[docs/BOOT_GUIDE.md](docs/BOOT_GUIDE.md)**
+- 持久化免电脑双系统（单分区 `boot_<slot>` + AVB 1.0 + 锁槽）：**[docs/DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md)**
+- 存量无损升级（保留 100% Data）：**[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**
+- 安全红线、FAQ 与 9008 救砖：**[docs/FAQ_AND_RECOVERY.md](docs/FAQ_AND_RECOVERY.md)**
 
-1. **写入或无损升级 `sda17` 系统窗口（默认 `--preserve-data`，自带 12 项护栏与 SHA-256 回读）**：
-   ```sh
-   python3 scripts/stream-tb321fu-sda17-root.py --serial <DEVICE_SERIAL> --dry-run
-   ```
-2. **打包引导镜像**：
-   ```sh
-   # 默认发行版（无 diagd 端口，内置 tb321fu-bootguard 无电脑自动解除看门狗）
-   env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave5_smooth --live-only
+常用命令速查：
+```bash
+# 1. 100% 只读前置体检
+python3 scripts/check-tb321fu-prereqs.py --serial <DEVICE_SERIAL>
 
-   # 如需联机诊断调试，显式追加 --dev-diagd（自动生成 0600 独立令牌，勿泄露/勿刷入持久化分区）
-   env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave5_smooth_dev --live-only --dev-diagd
-   ```
-3. **纯内存引导（首次验稳必走）**：
-   ```sh
-   fastboot -s <DEVICE_SERIAL> boot ../out_images/tb321fu_macos27_wave5_smooth_live.img
-   ```
+# 2. 写入或无损升级 sda17 系统窗口（默认 --preserve-data，12 项护栏 + SHA-256 回读）
+python3 scripts/stream-tb321fu-sda17-root.py --serial <DEVICE_SERIAL> --image <userdata-root.img> --dry-run
+
+# 3. 打包发行版镜像（无 diagd，autoreset=0）
+env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave6_als_lock --live-only --autoreset 0
+
+# 4. 纯内存零写盘启动（禁止 flash，自动拦截误传 initdata / dev 镜像）
+bash scripts/boot-tb321fu-macos.sh --serial <DEVICE_SERIAL> --image ../out_images/tb321fu_macos27_wave6_als_lock_live.img
+```
 
 ### 5. 零重启实时诊断（仅 `--dev-diagd` 开发版镜像）
 
