@@ -27,7 +27,16 @@
 
 ---
 
-## 一、实机硬件与宿主机硬要求
+## 一、实机硬件、外部材料与宿主机硬要求
+
+### 0. 外部材料准备清单（先核对清楚哪些必须、哪些是救砖底线）
+
+| 材料 | 是否必需 | 实际用途与来源 |
+|---|---|---|
+| **1. 本机 18 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）+ 14 份 Kirby 传感器 JSON** | **必需（`0→1` 本地构建期）** | 用于驱动 Adreno 750v2 / WCN7850 Wi-Fi & BT / NT36523N 触控 / AW882xx / Iris33 与自动亮度/IMU。<br>**来源二选一**：① 直接从自己已 Root 的平板原厂 Android 中只读拉取（`/vendor/firmware`、`/vendor/firmware_mnt/image`、`/vendor/bt_firmware/image`、`/vendor/etc/sensors/config`）；② 从对应版本官方固件包解包提取。 |
+| **2. 同版本官方 9008 线刷救砖包**（如 `TB321FU_ZUX_1.5.10.184_Tool`，含匹配该版本的 `prog_firehose_ddr.elf` + 完整官方分区镜像） | **改分区表 / 缩容前强烈建议必留底线；日常纯 `boot` 不需要** | 正常刷入流程不会直接拿它来刷机，但在**划分 `sda17` / F2FS 缩容改 GPT** 前务必提前备好作为终极救砖兜底（9008 救砖时严禁擦除身份分区）；也可作为离线提取上述 18 个固件的来源。 |
+| **3. 9008 物理工程线（黑+绿短接）** | **绝大多数情况不需要** | Y700 三代通常彻底关机按住 **音量上键 + 插主 USB-C 口** 即可进 9008 端口；仅极端进不去 9008 / 卡 CrashDump 时才需要。 |
+| **4. Apple 官方 macOS 27.3 (`26C5035r`) IPSW** | **必需（`0→1` 建盘一次）** | 用于生成 `17.6 GiB userdata-root.img` 系统卷与 APFS Data 种子（纯 `fastboot boot` 和双系统都只需建一次盘）。 |
 
 ### 1. 目标平板核对（切勿跨机型盲试）
 
@@ -148,8 +157,14 @@ workspace/
    ```bash
    cp local.toml.example local.toml
    ```
-2. 从你的原厂固件（`ZUXOS 1.5.10.184`）提取 [`proprietary-files.txt`](../proprietary-files.txt) 所列全部专有文件至 `../vendor_blobs/staged/` 并核对 SHA-256。
-3. （推荐，启用原生自动亮度与 6 轴 IMU）将原厂 `vendor/etc/sensors/config/` 下的 14 份 Kirby 配置 JSON 放至 `../vendor_blobs/vendor_extracted/etc/sensors/config/`（脚本会自动暂存到被 `.gitignore` 忽略的 `.cache/tb321fu-sensor-reg/`；缺失时也会自动回退空表保证编译通过）。
+2. **提取本机 18 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）至 `../vendor_blobs/staged/`**（两种方式二选一）：
+   - **方式 A（无需下完整 9008 大包，直接从已 Root 平板原厂 Android 只读拉取）**：
+     - `/vendor/firmware/`：`aw882xx_acf.bin`、`novatek_ts_csot_fw.bin`、`novatek_ts_boe_fw.bin`、`vpu33_4v.mbn`；
+     - `/vendor/firmware_mnt/image/` 与 `/vendor/bt_firmware/image/`：`a750_aqe.fw`、`a750_gmu.bin`、`a750_sqe.fw`、`a750_zap.mbn`、`amss.bin`、`amss20.bin`、`Data20.msc`、`hmtbtfw20.tlv`、`hmtbtfw20.ver`、`hmtnv20.b0202`、`hmtnv20.b104`；
+     - 拉取后按 [`proprietary-files.txt`](../proprietary-files.txt) 逐项核对 SHA-256。
+   - **方式 B（离线解包官方固件）**：从你提前备好的 `TB321FU_ZUX_1.5.10.184` 官方 9008 线刷包（`vendor` / `NON-HLOS.bin` / `BTFM.bin`）提取同等文件并核对 SHA-256。
+3. **（推荐，启用原生 ALS 自动亮度与 6 轴 IMU）提取 14 份 Kirby 传感器 JSON**：
+   - 从已 Root 平板的 `/vendor/etc/sensors/config/`（或官方固件 `vendor` 镜像）将 [`scripts/stage-tb321fu-sensor-reg.py`](../scripts/stage-tb321fu-sensor-reg.py) 中 `CURATED_JSONS` 列出的 14 份 JSON 放到 `../vendor_blobs/vendor_extracted/etc/sensors/config/`（构建脚本会自动暂存到被 `.gitignore` 忽略的 `.cache/tb321fu-sensor-reg/`；若未放置也会自动生成空回退表，不影响基础编译）。
 4. 生成本地 Adreno 750v2 固件头文件：
    ```bash
    python3 scripts/stage-tb321fu-adreno-fw.py
@@ -170,18 +185,25 @@ env -u SDKROOT ./unixnu build kernel --os macos-27
 env -u SDKROOT ./unixnu build userdata --os macos-27
 
 # 2. 构建 NativeAdrenoMetal.bundle、UX/系统套件（含锁屏液态玻璃键盘）与 Wi-Fi 运行时
+#    （如有预编译着色器缓存可追加 --seed-pack .cache/nm-macos27/a750-air-cache.nmpack；首次构建无需该参数）
 cd ../../y700-gen3-macos
-env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py --seed-pack .cache/nm-macos27/a750-air-cache.nmpack
+env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py
 env -u SDKROOT python3 scripts/build-tb321fu-ux-tools.py
 env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
 
-# 3. 跑全量宿主机单元测试（预期全部 OK）
+# 3. 跑全量宿主机单元测试（预期 30/30 OK）
 env -u SDKROOT python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-# 4. 打包首次建盘镜像（*_initdata.img）与日常发行版镜像（*_live.img，无 diagd）
-#    - 32 GiB sda17 默认使用 13 GiB Data 种子；
-#    - 150 GiB sda17 可先用 make-macos-data-seed-nosudo.py 生成 130 GiB 种子并通过 --data-seed 指定
-env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave6_release --autoreset 180
+# 4. 生成 APFS Data 种子（免 sudo；32 GiB sda17 用 --gib 13；150 GiB 扩容用 --gib 130）
+OS_DMG="../refs/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
+env -u SDKROOT python3 scripts/make-macos-data-seed-nosudo.py "$OS_DMG" .cache/data-macos27-13g.dbr --gib 13
+# （若已扩容至 150 GiB sda17，改为：--gib 130 输出 .cache/data-macos27-130g.dbr）
+
+# 5. 打包首次建盘镜像（*_initdata.img）与日常发行版镜像（*_live.img，无 diagd）
+env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py \
+  --tag wave6_release \
+  --autoreset 180 \
+  --data-seed .cache/data-macos27-13g.dbr
 ```
 
 产出物位于 `../out_images/`：

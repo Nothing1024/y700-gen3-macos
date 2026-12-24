@@ -188,7 +188,9 @@ workspace/
    ```sh
    cp local.toml.example local.toml
    ```
-2. 从你自己的 TB321FU 官方固件（`ZUXOS 1.5.10.184` 或兼容版本）提取 [`proprietary-files.txt`](proprietary-files.txt) 中列出的专有文件，核对 SHA-256 后放入 `../vendor_blobs/staged/`。
+2. **提取本机固件与准备救砖底线**（详见 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 顶部「外部材料准备清单」）：
+   - 从已 Root 的本机原厂 Android（`/vendor/firmware`、`/vendor/firmware_mnt/image`、`/vendor/bt_firmware/image`）或同版本官方固件包提取 [`proprietary-files.txt`](proprietary-files.txt) 中的 18 个专有文件放入 `../vendor_blobs/staged/` 并核对 SHA-256；可选提取 `/vendor/etc/sensors/config/` 下 14 份 Kirby 传感器 JSON 至 `../vendor_blobs/vendor_extracted/etc/sensors/config/` 以启用原生 ALS 自动亮度与 IMU；
+   - **强烈建议在改写 `sda17` 分区表前提前备好同版本官方 9008 线刷包**作为终极救砖底线（正常流程不会直接刷 9008 包，日常纯 `fastboot boot` 也无需使用）。
 3. 生成本地 Adreno 750v2 固件头文件（`.gitignore` 已忽略，不会入库）：
    ```sh
    python3 scripts/stage-tb321fu-adreno-fw.py
@@ -208,12 +210,11 @@ export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 ./unixnu build kernel --os macos-27
 ./unixnu build userdata --os macos-27
 
-# 3) 构建 NativeAdrenoMetal.bundle（默认主栈）、用户态 UX 工具、Wi-Fi 运行时与 diagd
+# 3) 构建 NativeAdrenoMetal.bundle（默认主栈，首次构建无需 --seed-pack）、用户态 UX 工具与 Wi-Fi 运行时
 cd ../../y700-gen3-macos
-env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py --seed-pack .cache/nm-macos27/a750-air-cache.nmpack
+env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py
 env -u SDKROOT python3 scripts/build-tb321fu-ux-tools.py
 env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
-env -u SDKROOT python3 tools/tb321fu-diagd/build.py .cache/tb321fu-diagd-stage
 ```
 
 ### 4. 写入独立分区、纯内存引导、持久化双系统与存储扩容
