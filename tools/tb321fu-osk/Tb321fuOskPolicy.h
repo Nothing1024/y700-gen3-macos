@@ -52,6 +52,7 @@ static inline bool tb_osk_is_external_keyboard(bool builtIn,
     if (tb_osk_streq(transport, "Virtual")) return false;
     if (tb_osk_streq(product, "Offline HID input probe")) return false;
     if (tb_osk_streq(product, "TB321FU System Wake")) return false;
+    if (tb_osk_streq(product, "TB321FU Virtual Keyboard")) return false;
     return true;
 }
 

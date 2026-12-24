@@ -143,6 +143,17 @@ static inline uint32_t tb_mac_keycode_to_hid_usage(uint16_t mac_keycode) {
     }
 }
 
+// Convert Apple CGEventFlags modifier mask to USB HID Boot Keyboard modifier byte:
+// bit 0 = Left Ctrl, bit 1 = Left Shift, bit 2 = Left Alt/Opt, bit 3 = Left GUI/Cmd.
+static inline uint8_t tb_mac_flags_to_hid_modifiers(uint64_t cg_flags) {
+    uint8_t mod = 0u;
+    if (cg_flags & 0x00040000ULL) mod |= 0x01u; // kCGEventFlagMaskControl
+    if (cg_flags & 0x00020000ULL) mod |= 0x02u; // kCGEventFlagMaskShift
+    if (cg_flags & 0x00080000ULL) mod |= 0x04u; // kCGEventFlagMaskAlternate
+    if (cg_flags & 0x00100000ULL) mod |= 0x08u; // kCGEventFlagMaskCommand
+    return mod;
+}
+
 #ifdef __cplusplus
 }
 #endif

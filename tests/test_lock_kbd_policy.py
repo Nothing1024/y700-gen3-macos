@@ -74,6 +74,14 @@ int main(void) {
     assert(tb_mac_keycode_to_hid_usage(126) == 0x52u); // Up Arrow
     assert(tb_mac_keycode_to_hid_usage(999) == 0u);    // Unknown
 
+    // 7b. CGEventFlags -> USB HID Boot Keyboard modifier bitmap verification.
+    assert(tb_mac_flags_to_hid_modifiers(0ULL) == 0x00u);
+    assert(tb_mac_flags_to_hid_modifiers(0x00040000ULL) == 0x01u); // Ctrl
+    assert(tb_mac_flags_to_hid_modifiers(0x00020000ULL) == 0x02u); // Shift
+    assert(tb_mac_flags_to_hid_modifiers(0x00080000ULL) == 0x04u); // Opt
+    assert(tb_mac_flags_to_hid_modifiers(0x00100000ULL) == 0x08u); // Cmd
+    assert(tb_mac_flags_to_hid_modifiers(0x001E0000ULL) == 0x0Fu); // All 4
+
     // 8. Null policy safety.
     d = tb_lock_kbd_evaluate(NULL, true, false, false);
     assert(!d.enter_lock_space && !d.show_liquid_panel);

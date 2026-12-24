@@ -385,8 +385,8 @@ def build_liquid_keyboard() -> None:
         "com.apple.private.tcc.allow": ["kTCCServicePostEvent"],
         "com.apple.private.SkyLight.accessibility.ui": True,
         "com.apple.private.accessibility.secureTap": True,
-        "com.apple.private.hid.client.event-dispatch": True,
         "com.apple.private.accessibility.visuals": True,
+        "com.apple.developer.hid.virtual.device": True,
     }, fmt=plistlib.FMT_XML))
     run([
         CLANGXX, "-target", "arm64e-apple-macos14.0", "-isysroot", SDK,

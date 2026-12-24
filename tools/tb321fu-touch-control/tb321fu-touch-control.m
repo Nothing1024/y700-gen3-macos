@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 enum {
     TB_ACT_NONE = 0,
@@ -51,15 +52,49 @@ static bool isChineseLocale(void) {
     return langs.count > 0 && [langs.firstObject hasPrefix:@"zh"];
 }
 
+static void clearModifiersOnHidTap(CGEventSourceRef src, CGEventFlags flags) {
+    if (!flags) return;
+    const CGKeyCode modCodes[4] = { 59 /* Ctrl */, 56 /* Shift */, 58 /* Opt */, 55 /* Cmd */ };
+    const CGEventFlags modMasks[4] = {
+        kCGEventFlagMaskControl, kCGEventFlagMaskShift,
+        kCGEventFlagMaskAlternate, kCGEventFlagMaskCommand
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (flags & modMasks[i]) {
+            CGEventRef mup = CGEventCreateKeyboardEvent(src, modCodes[i], false);
+            if (mup) {
+                CGEventSetType(mup, kCGEventFlagsChanged);
+                CGEventSetFlags(mup, 0);
+                CGEventPost(kCGHIDEventTap, mup);
+                CFRelease(mup);
+            }
+        }
+    }
+    CGEventRef clr = CGEventCreate(src);
+    if (clr) {
+        CGEventSetType(clr, kCGEventFlagsChanged);
+        CGEventSetFlags(clr, 0);
+        CGEventPost(kCGHIDEventTap, clr);
+        CFRelease(clr);
+    }
+}
+
 static void postKeyCombo(CGKeyCode keyCode, CGEventFlags flags) {
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    // Use private source state and explicitly clear modifier flags on keyUp + FlagsChanged(0)
+    // so WindowServer's global HID modifier state never latches Control/Command stuck down.
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef dn = CGEventCreateKeyboardEvent(src, keyCode, true);
     CGEventRef up = CGEventCreateKeyboardEvent(src, keyCode, false);
     if (dn && up) {
         CGEventSetFlags(dn, flags);
-        CGEventSetFlags(up, flags);
+        CGEventSetFlags(up, 0);
         CGEventPost(kCGHIDEventTap, dn);
+        usleep(8000);
         CGEventPost(kCGHIDEventTap, up);
+    }
+    if (flags != 0) {
+        usleep(4000);
+        clearModifiersOnHidTap(src, flags);
     }
     if (dn) CFRelease(dn);
     if (up) CFRelease(up);

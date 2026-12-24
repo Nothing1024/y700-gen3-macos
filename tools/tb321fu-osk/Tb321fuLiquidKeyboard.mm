@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // tb321fu-liquidkbd: Liquid Glass K1-K5 Virtual Keyboard with BSD-clean built-in Chinese Pinyin engine
 // and native macOS Lock Screen / LoginWindow support via SkyLight SLSSpaceSetAbsoluteLevel(500) +
-// IOHIDEventSystemClientDispatchEvent (immune to Secure Event Input).
+// IOHIDUserDevice virtual USB HID keyboard (immune to Secure Event Input).
 //
 // Features:
 //   - Non-activating translucent NSVisualEffectView NSPanel (never steals focus)
@@ -20,6 +20,7 @@
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <os/log.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 #include "Tb321fuOskPolicy.h"
@@ -74,6 +75,7 @@ typedef CGSSpaceID (*SLSSpaceCreateFn)(CGSConnectionID, int, CFDictionaryRef);
 typedef int (*SLSSpaceSetLevelFn)(CGSConnectionID, CGSSpaceID, int);
 typedef void (*SLSSpacesArrayFn)(CGSConnectionID, CFArrayRef);
 typedef void (*SLSWinSpacesFn)(CGSConnectionID, CFArrayRef, CFArrayRef);
+typedef void (*SLSSpaceDestroyFn)(CGSConnectionID, CGSSpaceID);
 
 typedef struct {
     bool ready;
@@ -84,6 +86,7 @@ typedef struct {
     SLSSpacesArrayFn hideSpaces;
     SLSWinSpacesFn addWins;
     SLSWinSpacesFn removeWins;
+    SLSSpaceDestroyFn spaceDestroy;
     CGSSpaceID lockSpace;
 } SkyLightBridge;
 
@@ -100,46 +103,109 @@ static bool loadSkyLightBridge(void) {
     gSls.hideSpaces = (SLSSpacesArrayFn)dlsym(sl, "SLSHideSpaces");
     gSls.addWins = (SLSWinSpacesFn)dlsym(sl, "SLSAddWindowsToSpaces");
     gSls.removeWins = (SLSWinSpacesFn)dlsym(sl, "SLSRemoveWindowsFromSpaces");
+    gSls.spaceDestroy = (SLSSpaceDestroyFn)dlsym(sl, "SLSSpaceDestroy");
     gSls.ready = (gSls.mainCid && gSls.spaceCreate && gSls.spaceSetLevel &&
                   gSls.showSpaces && gSls.hideSpaces && gSls.addWins && gSls.removeWins);
     return gSls.ready;
 }
 
-// Private IOKit HID Event System client for Lock Screen / Secure Input keyboard injection
-// (authorized by com.apple.private.hid.client.event-dispatch).
-typedef CFTypeRef (*HidClientCreateFn)(CFAllocatorRef);
-typedef CFTypeRef (*HidCreateKbdEventFn)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
-typedef void (*HidDispatchEventFn)(CFTypeRef, CFTypeRef);
+// Virtual kernel HID Boot Keyboard (IOHIDUserDevice) for Lock Screen / LoginWindow password entry
+// (authorized by com.apple.developer.hid.virtual.device; routes through AppleUserHIDEventDriver like
+// a real hardware keyboard and is completely immune to Secure Event Input).
+typedef CFTypeRef (*UhidCreateFn)(CFAllocatorRef, CFDictionaryRef);
+typedef IOReturn (*UhidReportFn)(CFTypeRef, const uint8_t *, CFIndex);
 
 typedef struct {
-    bool ready;
-    CFTypeRef client;
-    HidCreateKbdEventFn createKbd;
-    HidDispatchEventFn dispatch;
-} HidDispatchBridge;
+    bool symbolsLoaded;
+    UhidCreateFn createFn;
+    UhidReportFn reportFn;
+    CFTypeRef dev;
+} VirtualHidKbdBridge;
 
-static HidDispatchBridge gHid;
+static VirtualHidKbdBridge gVirtKbd;
 
-static bool loadHidDispatchBridge(void) {
-    if (gHid.ready) return true;
+static const uint8_t kVirtKbdReportDesc[] = {
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x06,       // Usage (Keyboard)
+    0xA1, 0x01,       // Collection (Application)
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0xE0,       //   Usage Minimum (Left Control)
+    0x29, 0xE7,       //   Usage Maximum (Right GUI)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
+    0x75, 0x01,       //   Report Size (1)
+    0x95, 0x08,       //   Report Count (8)
+    0x81, 0x02,       //   Input (Data, Variable, Absolute) - Modifier byte
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x08,       //   Report Size (8)
+    0x81, 0x01,       //   Input (Constant) - Reserved byte
+    0x95, 0x06,       //   Report Count (6)
+    0x75, 0x08,       //   Report Size (8)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x65,       //   Logical Maximum (101)
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00,       //   Usage Minimum (0)
+    0x29, 0x65,       //   Usage Maximum (101)
+    0x81, 0x00,       //   Input (Data, Array) - 6 keycode slots
+    0xC0              // End Collection
+};
+
+static bool loadVirtualKbdSymbols(void) {
+    if (gVirtKbd.symbolsLoaded) return (gVirtKbd.createFn && gVirtKbd.reportFn);
+    gVirtKbd.symbolsLoaded = true;
     void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
     if (!iok) return false;
-    HidClientCreateFn createCli = (HidClientCreateFn)dlsym(iok, "IOHIDEventSystemClientCreate");
-    if (!createCli) createCli = (HidClientCreateFn)dlsym(iok, "IOHIDEventSystemClientCreateSimpleClient");
-    gHid.createKbd = (HidCreateKbdEventFn)dlsym(iok, "IOHIDEventCreateKeyboardEvent");
-    gHid.dispatch = (HidDispatchEventFn)dlsym(iok, "IOHIDEventSystemClientDispatchEvent");
-    if (!createCli || !gHid.createKbd || !gHid.dispatch) return false;
-    gHid.client = createCli(kCFAllocatorDefault);
-    gHid.ready = (gHid.client != NULL);
-    return gHid.ready;
+    gVirtKbd.createFn = (UhidCreateFn)dlsym(iok, "IOHIDUserDeviceCreate");
+    gVirtKbd.reportFn = (UhidReportFn)dlsym(iok, "IOHIDUserDeviceHandleReport");
+    return (gVirtKbd.createFn && gVirtKbd.reportFn);
 }
 
-static bool dispatchHidKey(uint32_t usage, bool down) {
-    if (!gHid.ready || !usage) return false;
-    CFTypeRef ev = gHid.createKbd(kCFAllocatorDefault, mach_absolute_time(), 0x07u, usage, down ? true : false, 0u);
-    if (!ev) return false;
-    gHid.dispatch(gHid.client, ev);
-    CFRelease(ev);
+static CFTypeRef createVirtualKbdInstance(void) {
+    if (!loadVirtualKbdSymbols()) return NULL;
+    NSData *desc = [NSData dataWithBytes:kVirtKbdReportDesc length:sizeof(kVirtKbdReportDesc)];
+    NSDictionary *props = @{
+        @"ReportDescriptor": desc,
+        @"Product": @"TB321FU Virtual Keyboard",
+        @"VendorID": @(0x05AC),
+        @"ProductID": @(0x0280),
+        @"CountryCode": @(0),
+        @"KeyboardType": @(40),
+        @"Built-In": @(YES),
+        @"Transport": @"Virtual",
+        @"PrimaryUsagePage": @(0x01),
+        @"PrimaryUsage": @(0x06),
+    };
+    return gVirtKbd.createFn(kCFAllocatorDefault, (__bridge CFDictionaryRef)props);
+}
+
+static bool ensureVirtualKbdActive(bool enable) {
+    if (enable) {
+        if (gVirtKbd.dev) return true;
+        gVirtKbd.dev = createVirtualKbdInstance();
+        os_log(OS_LOG_DEFAULT, "tb321fu-liquidkbd: virtual HID keyboard create=%{public}s",
+               gVirtKbd.dev ? "ok" : "failed");
+        return gVirtKbd.dev != NULL;
+    }
+    if (gVirtKbd.dev) {
+        CFRelease(gVirtKbd.dev);
+        gVirtKbd.dev = NULL;
+        os_log(OS_LOG_DEFAULT, "tb321fu-liquidkbd: virtual HID keyboard destroyed");
+    }
+    return true;
+}
+
+static bool dispatchVirtualHidKey(uint32_t usage, uint8_t modMask) {
+    if (!usage || usage > 0x65u) return false;
+    if (!gVirtKbd.dev && !ensureVirtualKbdActive(true)) return false;
+    uint8_t dn[8] = { modMask, 0u, (uint8_t)usage, 0u, 0u, 0u, 0u, 0u };
+    uint8_t up[8] = { 0u,      0u, 0u,             0u, 0u, 0u, 0u, 0u };
+    IOReturn r1 = gVirtKbd.reportFn(gVirtKbd.dev, dn, (CFIndex)sizeof(dn));
+    usleep(8000);
+    IOReturn r2 = gVirtKbd.reportFn(gVirtKbd.dev, up, (CFIndex)sizeof(up));
+    if (r1 != kIOReturnSuccess || r2 != kIOReturnSuccess) {
+        os_log_error(OS_LOG_DEFAULT, "tb321fu-liquidkbd: virtual HID report failed r1=0x%x r2=0x%x", r1, r2);
+        return false;
+    }
     return true;
 }
 
@@ -196,36 +262,56 @@ static const KeySpec kRow5[] = {
     {"⌨", "⌨", 0, 1.1, 6},
 };
 
-static void sendKeyCode(CGKeyCode code, CGEventFlags flags, bool preferHidDispatch) {
-    if (preferHidDispatch && loadHidDispatchBridge()) {
-        const uint32_t usage = tb_mac_keycode_to_hid_usage(code);
-        if (usage) {
-            const bool sh = (flags & kCGEventFlagMaskShift) != 0;
-            const bool ct = (flags & kCGEventFlagMaskControl) != 0;
-            const bool op = (flags & kCGEventFlagMaskAlternate) != 0;
-            const bool cm = (flags & kCGEventFlagMaskCommand) != 0;
-            if (sh) dispatchHidKey(0xe1u, true);
-            if (ct) dispatchHidKey(0xe0u, true);
-            if (op) dispatchHidKey(0xe2u, true);
-            if (cm) dispatchHidKey(0xe3u, true);
-            const bool ok = dispatchHidKey(usage, true) && dispatchHidKey(usage, false);
-            if (cm) dispatchHidKey(0xe3u, false);
-            if (op) dispatchHidKey(0xe2u, false);
-            if (ct) dispatchHidKey(0xe0u, false);
-            if (sh) dispatchHidKey(0xe1u, false);
-            if (ok) return;
+static void clearModifiersOnHidTap(CGEventSourceRef src, CGEventFlags flags) {
+    if (!flags) return;
+    const CGKeyCode modCodes[4] = { 59 /* Ctrl */, 56 /* Shift */, 58 /* Opt */, 55 /* Cmd */ };
+    const CGEventFlags modMasks[4] = {
+        kCGEventFlagMaskControl, kCGEventFlagMaskShift,
+        kCGEventFlagMaskAlternate, kCGEventFlagMaskCommand
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (flags & modMasks[i]) {
+            CGEventRef mup = CGEventCreateKeyboardEvent(src, modCodes[i], false);
+            if (mup) {
+                CGEventSetType(mup, kCGEventFlagsChanged);
+                CGEventSetFlags(mup, 0);
+                CGEventPost(kCGHIDEventTap, mup);
+                CFRelease(mup);
+            }
         }
     }
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef clr = CGEventCreate(src);
+    if (clr) {
+        CGEventSetType(clr, kCGEventFlagsChanged);
+        CGEventSetFlags(clr, 0);
+        CGEventPost(kCGHIDEventTap, clr);
+        CFRelease(clr);
+    }
+}
+
+static void sendKeyCode(CGKeyCode code, CGEventFlags flags, bool preferVirtualHid) {
+    if (preferVirtualHid) {
+        const uint32_t usage = tb_mac_keycode_to_hid_usage(code);
+        const uint8_t modMask = tb_mac_flags_to_hid_modifiers((uint64_t)flags);
+        if (usage && dispatchVirtualHidKey(usage, modMask)) {
+            return;
+        }
+    }
+    // Use private source state and explicitly clear modifier flags on keyUp + FlagsChanged(0)
+    // so WindowServer never latches Shift/Ctrl/Opt/Cmd stuck down across subsequent touches.
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef dn = CGEventCreateKeyboardEvent(src, code, true);
     CGEventRef up = CGEventCreateKeyboardEvent(src, code, false);
     if (dn && up) {
-        if (flags) {
-            CGEventSetFlags(dn, flags);
-            CGEventSetFlags(up, flags);
-        }
+        CGEventSetFlags(dn, flags);
+        CGEventSetFlags(up, 0);
         CGEventPost(kCGHIDEventTap, dn);
+        if (flags != 0) usleep(8000);
         CGEventPost(kCGHIDEventTap, up);
+    }
+    if (flags != 0) {
+        usleep(4000);
+        clearModifiersOnHidTap(src, flags);
     }
     if (dn) CFRelease(dn);
     if (up) CFRelease(up);
@@ -234,7 +320,7 @@ static void sendKeyCode(CGKeyCode code, CGEventFlags flags, bool preferHidDispat
 
 static void sendUnicodeString(NSString *str) {
     if (str.length == 0) return;
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     NSUInteger offset = 0;
     while (offset < str.length) {
         NSUInteger chunk = MIN((NSUInteger)16, str.length - offset);
@@ -243,6 +329,8 @@ static void sendUnicodeString(NSString *str) {
         CGEventRef dn = CGEventCreateKeyboardEvent(src, 0, true);
         CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
         if (dn && up) {
+            CGEventSetFlags(dn, 0);
+            CGEventSetFlags(up, 0);
             CGEventKeyboardSetUnicodeString(dn, (UniCharCount)chunk, u16);
             CGEventKeyboardSetUnicodeString(up, (UniCharCount)chunk, u16);
             CGEventPost(kCGHIDEventTap, dn);
@@ -348,6 +436,7 @@ static bool hasExternalKeyboardNow(void) {
         NSArray *wArr = @[@(self.panel.windowNumber)];
         gSls.showSpaces(cid, (__bridge CFArrayRef)spArr);
         gSls.addWins(cid, (__bridge CFArrayRef)wArr, (__bridge CFArrayRef)spArr);
+        (void)ensureVirtualKbdActive(true);
         _inLockSpace = true;
     } else if (_inLockSpace) {
         if (gSls.lockSpace) {
@@ -355,7 +444,12 @@ static bool hasExternalKeyboardNow(void) {
             NSArray *wArr = @[@(self.panel.windowNumber)];
             gSls.removeWins(cid, (__bridge CFArrayRef)wArr, (__bridge CFArrayRef)spArr);
             gSls.hideSpaces(cid, (__bridge CFArrayRef)spArr);
+            if (gSls.spaceDestroy) {
+                gSls.spaceDestroy(cid, gSls.lockSpace);
+                gSls.lockSpace = 0;
+            }
         }
+        (void)ensureVirtualKbdActive(false);
         self.panel.level = NSFloatingWindowLevel;
         _inLockSpace = false;
     }
@@ -376,6 +470,9 @@ static bool hasExternalKeyboardNow(void) {
     p.opaque = NO;
     p.backgroundColor = NSColor.clearColor;
     p.level = NSFloatingWindowLevel;
+    p.floatingPanel = YES;
+    p.hidesOnDeactivate = NO;
+    p.becomesKeyOnlyIfNeeded = YES;
     p.hasShadow = YES;
     p.movableByWindowBackground = YES;
     p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -754,7 +851,7 @@ static void onHidDeviceChanged(void *refcon, io_iterator_t iter) {
     tb_lock_kbd_init(&_lockPolicy);
     (void)loadLegacyUaBridge();
     (void)loadSkyLightBridge();
-    (void)loadHidDispatchBridge();
+    (void)loadVirtualKbdSymbols();
     [self buildPanel];
 
     _hidPort = IONotificationPortCreate(kIOMainPortDefault);
@@ -850,12 +947,14 @@ int main(int argc, const char **argv) {
                 auto v = eng.query("nihao");
                 const bool uaReady = loadLegacyUaBridge();
                 const bool slsReady = loadSkyLightBridge();
-                const bool hidReady = loadHidDispatchBridge();
-                printf("liquidkbd_ready=1 post_event=%d ext_kbd=%d sls_ready=%d hid_dispatch=%d ua_on=%d screen_locked=%d pinyin_sample=%s\n",
+                CFTypeRef testDev = createVirtualKbdInstance();
+                const bool vhidReady = (testDev != NULL);
+                if (testDev) CFRelease(testDev);
+                printf("liquidkbd_ready=1 post_event=%d ext_kbd=%d sls_ready=%d vhid_ready=%d ua_on=%d screen_locked=%d pinyin_sample=%s\n",
                        CGPreflightPostEventAccess() ? 1 : 0,
                        hasExternalKeyboardNow() ? 1 : 0,
                        slsReady ? 1 : 0,
-                       hidReady ? 1 : 0,
+                       vhidReady ? 1 : 0,
                        (uaReady && gLegacyUa.isEnabled()) ? 1 : 0,
                        isScreenLockedOrLoginWindowNow() ? 1 : 0,
                        v.empty() ? "-" : v[0].c_str());
