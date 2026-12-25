@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
@@ -68,6 +69,12 @@ def main() -> None:
         action="store_true",
         help="Only overlay Platforms/Lenovo/tb321fuPkg and Resources/Configs/tb321fu.toml into ../mu-silicium",
     )
+    ap.add_argument(
+        "--cmd-len",
+        type=int,
+        default=32768,
+        help="EDK II `build --cmd-len` threshold to avoid broken response-file splitting on long workspace paths (default: 32768)",
+    )
     args = ap.parse_args()
 
     uefi_dir = args.uefi_dir.resolve()
@@ -91,12 +98,33 @@ def main() -> None:
             env.setdefault("CLANG_BIN", f"{llvm_dir}/")
             break
 
-    subprocess.run(
-        ["./unixnu", "build", "firmware", "-D", str(REPO), "--os", "macos-27", "--uefi", str(uefi_dir)],
-        cwd=unixnu_dir,
-        env=env,
-        check=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="tb321fu-edk2-hook-") as hook_dir:
+        if args.cmd_len and args.cmd_len > 0:
+            # UniXNU's firmware.py invokes `BaseTools/BinWrappers/PosixLike/build` with `PYTHON_COMMAND=python3`
+            # and no `--cmd-len` (leaving EDK II's Windows-era 4096-char default, which splits deep workspace
+            # paths into cc_resp.txt). Prepend a `python3` exec-shim onto PATH that appends `--cmd-len <N>`
+            # exclusively to EDK II `Source/Python/build/build.py` while keeping `Mu_Basecore` 100% git-clean.
+            py_shim = Path(hook_dir) / "python3"
+            py_shim.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                f"real_py = {sys.executable!r}\n"
+                "argv = list(sys.argv[1:])\n"
+                "if any(a.replace('\\\\', '/').endswith('/Source/Python/build/build.py') for a in argv):\n"
+                "    if '--cmd-len' not in argv and '-l' not in argv:\n"
+                f"        argv.extend(['--cmd-len', '{int(args.cmd_len)}'])\n"
+                "os.execv(real_py, [real_py, *argv])\n",
+                encoding="utf-8",
+            )
+            py_shim.chmod(0o755)
+            env["PATH"] = f"{hook_dir}:{env.get('PATH', '')}"
+
+        subprocess.run(
+            [sys.executable, "./unixnu", "build", "firmware", "-D", str(REPO), "--os", "macos-27", "--uefi", str(uefi_dir)],
+            cwd=unixnu_dir,
+            env=env,
+            check=True,
+        )
     fd_path = uefi_dir / "Build/tb321fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
     if not fd_path.is_file() or fd_path.stat().st_size != EXPECTED_FD_BYTES:
         raise SystemExit(f"Expected {EXPECTED_FD_BYTES:#x}-byte SILICIUM_UEFI.fd at {fd_path}")

@@ -20,6 +20,10 @@
   DEFINE TB321FU_BOOT_GUARD      = 1
 !endif
 
+!ifndef ENABLE_SECUREBOOT
+  DEFINE ENABLE_SECUREBOOT       = 0
+!endif
+
 !include LanaiPkg/LanaiPkg.dsc.inc
 
 [PcdsFixedAtBuild]

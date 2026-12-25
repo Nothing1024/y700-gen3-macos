@@ -25,6 +25,35 @@ def git_head(path: Path) -> str | None:
         return None
 
 
+def git_pinned_upstream_sha(path: Path) -> str | None:
+    """If a local checkout was initialized from a tarball snapshot (`pinned <repo>@<40-hex>`), return `<40-hex>`."""
+    if not (path / ".git").exists():
+        return None
+    try:
+        subj = subprocess.check_output(
+            ["git", "-C", str(path), "log", "-n", "1", "--format=%s"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
+    if subj.startswith("pinned ") and "@" in subj:
+        cand = subj.rsplit("@", 1)[-1].strip()
+        if len(cand) == 40 and all(c in "0123456789abcdef" for c in cand):
+            return cand
+    return None
+
+
+def commit_matches(path: Path, expected: str) -> tuple[bool, str | None]:
+    cur = git_head(path)
+    if cur == expected:
+        return True, cur
+    snap = git_pinned_upstream_sha(path)
+    if snap == expected:
+        return True, f"{snap} (snapshot:{(cur or '')[:8]})"
+    return False, cur
+
+
 def clone_or_checkout(url: str, dest: Path, commit: str, mirror: str | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not (dest / ".git").exists():
@@ -69,15 +98,13 @@ def check_workspace(workspace: Path, pins_data: dict) -> tuple[bool, list[dict]]
             continue
 
         dest = workspace / entry["path"]
-        cur = git_head(dest)
-        ok = cur == entry["commit"]
+        ok, cur = commit_matches(dest, entry["commit"])
         if not ok:
             all_ok = False
         sub_results = []
         for sub in entry.get("submodules", []):
             sub_dir = dest / sub["path"]
-            sub_cur = git_head(sub_dir)
-            sub_ok = sub_cur == sub["commit"]
+            sub_ok, sub_cur = commit_matches(sub_dir, sub["commit"])
             if not sub_ok:
                 all_ok = False
             sub_results.append({
@@ -104,12 +131,14 @@ def sync_workspace(workspace: Path, pins_data: dict, include_optional: bool = Fa
         dest = workspace / entry["path"]
         clone_or_checkout(entry["git"], dest, entry["commit"], mirror=entry.get("mirror"))
         if entry.get("submodules"):
-            subprocess.run(["git", "-C", str(dest), "submodule", "update", "--init", "--recursive"], check=True)
+            sub_paths = [sub["path"] for sub in entry["submodules"]]
+            subprocess.run(["git", "-C", str(dest), "submodule", "update", "--init", "--", *sub_paths], check=True)
             for sub in entry["submodules"]:
                 sub_dir = dest / sub["path"]
+                sub_ok, _ = commit_matches(sub_dir, sub["commit"])
                 if sub.get("git") and not (sub_dir / ".git").exists():
                     clone_or_checkout(sub["git"], sub_dir, sub["commit"])
-                elif git_head(sub_dir) != sub["commit"]:
+                elif not sub_ok:
                     subprocess.run(["git", "-C", str(sub_dir), "fetch", "origin", sub["commit"]], check=False)
                     subprocess.run(["git", "-C", str(sub_dir), "checkout", sub["commit"]], check=True)
         print(f"[OK] {entry['name']} @ {entry['commit'][:12]} ({dest})")

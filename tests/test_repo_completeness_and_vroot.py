@@ -154,6 +154,9 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
 
     def test_uefi_tb321fupkg_overlay_completeness(self) -> None:
         umod = load_script_module("build_uefi", "scripts/build-tb321fu-uefi.py")
+        board = tomllib.loads((REPO / "board.toml").read_text(encoding="utf-8"))
+        self.assertEqual(board["firmware"]["defines"].get("ENABLE_SECUREBOOT"), "0")
+
         cfg = tomllib.loads((REPO / "firmware/mu-silicium/Resources/Configs/tb321fu.toml").read_text(encoding="utf-8"))
         self.assertEqual(cfg["uefi_fd"]["base"], 0xA7100000)
         self.assertEqual(cfg["uefi_fd"]["size"], 0x300000)
@@ -162,6 +165,7 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
         fdf = REPO / "firmware/mu-silicium/Platforms/Lenovo/tb321fuPkg/tb321fu.fdf"
         self.assertTrue(dsc.is_file())
         self.assertTrue(fdf.is_file())
+        self.assertIn("DEFINE ENABLE_SECUREBOOT", dsc.read_text(encoding="utf-8"))
 
         # Every tb321fuPkg/*.inf referenced in tb321fu.dsc must exist in firmware/mu-silicium/Platforms/Lenovo/
         for m in re.finditer(r"(tb321fuPkg/[A-Za-z0-9_./-]+\.inf)", dsc.read_text(encoding="utf-8")):
@@ -216,6 +220,10 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
             self.assertRegex(r["commit"], sha_re, f"Invalid commit SHA for {r['name']}")
             for sub in r.get("submodules", []):
                 self.assertRegex(sub["commit"], sha_re, f"Invalid submodule SHA for {r['name']}:{sub['path']}")
+                if r["name"] == "mu-silicium" and sub["path"] == "Common/Mu":
+                    self.assertEqual(sub["commit"], "b8d46c71610318e36a661819e1e3c0b8bdda413a")
+                if r["name"] == "mu-silicium" and sub["path"] == "Common/Mu_OEM_Sample":
+                    self.assertEqual(sub["commit"], "b70b4b7bb02c43bf9db2172dfb3ed0457e2361d6")
 
         # Repository-wide PII / local machine path guard (AGENTS.md Rule 10)
         forbidden_tokens = ("HA24ZP0J", "/Users/" + "nothing")

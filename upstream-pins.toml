@@ -91,11 +91,13 @@ commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
 
 [[repo.submodules]]
 path = "Common/Mu"
-commit = "eca36fd2f865dd5aa56fc58aada72a8c0419eac4"
+git = "https://github.com/microsoft/mu_plus.git"
+commit = "b8d46c71610318e36a661819e1e3c0b8bdda413a"
 
 [[repo.submodules]]
 path = "Common/Mu_OEM_Sample"
-commit = "f3477718565919e943684c1e75bcbf9760952934"
+git = "https://github.com/microsoft/mu_oem_sample.git"
+commit = "b70b4b7bb02c43bf9db2172dfb3ed0457e2361d6"
 
 [[repo]]
 name = "mesa-compiler"

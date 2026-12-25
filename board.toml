@@ -75,6 +75,7 @@ patches = [
 
 [firmware.defines]
 TB321FU_BOOT_GUARD = "1"
+ENABLE_SECUREBOOT = "0"
 FD_BASE = "0xA7100000"
 FD_SIZE = "0x300000"
 FD_BLOCKS = "0x300"
