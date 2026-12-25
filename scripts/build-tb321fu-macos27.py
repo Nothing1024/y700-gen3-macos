@@ -920,6 +920,17 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT).resolve()
 SHENG_PACKAGE = DEVICE.parent / 'refs/UniXNU-sheng/package'
 CAIHONG_ROOT = DEVICE.parent / 'refs/UniXNU-caihong'
 ATH12K_ROOT = DEVICE.parent / 'refs/Ath12kWifi'
+
+# Auto-stage QcomIris-work, QcaBluetooth-work, and Ath12kWifi objects on fresh checkouts
+_prep_deps = DEVICE / 'scripts/prepare-tb321fu-kernel-deps.py'
+if not _prep_deps.is_file():
+    _prep_deps = Path(__file__).resolve().with_name('prepare-tb321fu-kernel-deps.py')
+if _prep_deps.is_file() and (
+    not (DEVICE / '.cache/QcomIris-work/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c').is_file()
+    or not (DEVICE / '.cache/QcaBluetooth-work/out/linux/btqca.c').is_file()
+    or len(list((DEVICE / '.cache/tb321fu-ath12k-build/objects').glob('*.o'))) <= 10
+):
+    subprocess.run([sys.executable, str(_prep_deps)], env={**CLEAN_ENV, 'UNIXNU_DEVICE': str(DEVICE)}, check=True)
 ETH_OUT = ROOT / 'build/tb321fu-ethernet'
 ETH_OUT.mkdir(parents=True, exist_ok=True)
 eth_path, eth_abi = fixture('net-ether')
@@ -1225,9 +1236,15 @@ require(len(ath12k_objs) > 10, f'missing staged Ath12kWifi objects in {ATH12K_OB
 
 # Compose PadAth12kCallbacks.inc + patched WifiFirmware.c + patched WifiNet.cpp (caihong compose_pad_wifi logic)
 def _patch_wifi(name):
+    patch_name = Path(name).stem + '.patch'
+    patch_path = (
+        DEVICE / 'patches/wifi' / patch_name
+        if (DEVICE / 'patches/wifi' / patch_name).is_file()
+        else CAIHONG_ROOT / 'patches/wifi' / patch_name
+    )
     return subprocess.check_output(
         ['patch', '--silent', '--batch', '--fuzz=0', '--output=-',
-         str(SHENG_PACKAGE / name), str(CAIHONG_ROOT / 'patches/wifi' / (Path(name).stem + '.patch'))],
+         str(SHENG_PACKAGE / name), str(patch_path)],
         text=True, env=CLEAN_ENV)
 
 wp_src = (SHENG_PACKAGE / 'WifiProbe.cpp').read_text()
@@ -1390,9 +1407,10 @@ adsp_c_objs = [
     compile_c(SHENG_PACKAGE / name, ADSP_OUT / f'{Path(name).stem}.o', record=C_RECORD, extra=adsp_c_inc)
     for name in ('QcomQmp.c', 'QcomGlink.c', 'QcomSmem.c', 'QcomSmp2p.c', 'ShengGpr.c')
 ]
+pad_ar_src = KITS / 'PadAudioReach.c' if (KITS / 'PadAudioReach.c').is_file() else (CAIHONG_ROOT / 'package/PadAudioReach.c')
 pad_ar_c = ADSP_OUT / 'PadAudioReach.c'
 pad_ar_c.write_text(
-    (CAIHONG_ROOT / 'package/PadAudioReach.c').read_text().replace(
+    pad_ar_src.read_text().replace(
         '#include "../sources/UniXNU-sheng/package/ShengGpr.h"', '#include "ShengGpr.h"'))
 adsp_c_objs.append(compile_c(pad_ar_c, ADSP_OUT / 'PadAudioReach.o',
                              record=C_RECORD, extra=adsp_c_inc))

@@ -25,9 +25,16 @@ import subprocess
 HERE = Path(__file__).resolve()
 DEVICE = HERE.parents[1]
 UNIXNU_DIR = DEVICE.parent
-M2A_REF = UNIXNU_DIR / "refs/Metal2Adreno"
+M2A_REF = (
+    UNIXNU_DIR / "refs/metal2adreno"
+    if (UNIXNU_DIR / "refs/metal2adreno/.git").exists()
+    else UNIXNU_DIR / "refs/Metal2Adreno"
+)
 M2A_DEPS = UNIXNU_DIR / ".cache/m2a-deps"
 CACHE_ROOT = DEVICE / ".cache/m2a-macos27"
+M2A_BASE_PATCH = DEVICE / "patches/metal2adreno/tb321fu-macos27-m2a-base.patch"
+MESA_25_URL = "https://archive.mesa3d.org/mesa-25.0.7.tar.xz"
+MESA_25_SHA256 = "592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6"
 
 M2A_NV12_P010_H = r"""// SPDX-License-Identifier: MIT
 #ifndef M2A_NV12_H
@@ -771,11 +778,24 @@ def main() -> None:
     args = parser.parse_args()
 
     os.environ["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{os.environ.get('PATH', '')}"
+    if not (M2A_REF / "CMakeLists.txt").is_file():
+        raise SystemExit(
+            f"Missing optional Metal2Adreno source tree at {M2A_REF} "
+            "(run `python3 scripts/sync-tb321fu-deps.py --sync --include-optional`)"
+        )
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+    M2A_DEPS.mkdir(parents=True, exist_ok=True)
     mesa_tar = M2A_DEPS / "mesa-25.0.7.tar.xz"
     venv_py = M2A_DEPS / "venv/bin/python3"
-    if not mesa_tar.is_file() or not venv_py.is_file():
-        raise SystemExit(f"Missing cached Mesa deps in {M2A_DEPS}")
+    if not mesa_tar.is_file():
+        print(f"[M2A-MACOS27] Downloading {MESA_25_URL} -> {mesa_tar} ...", flush=True)
+        subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(mesa_tar), MESA_25_URL], check=True)
+    if hashlib.sha256(mesa_tar.read_bytes()).hexdigest() != MESA_25_SHA256:
+        raise SystemExit(f"SHA-256 mismatch on {mesa_tar}")
+    if not venv_py.is_file():
+        print(f"[M2A-MACOS27] Creating Mesa Python build venv in {M2A_DEPS / 'venv'} ...", flush=True)
+        subprocess.run(["python3", "-m", "venv", str(M2A_DEPS / "venv")], check=True)
+        subprocess.run([str(venv_py), "-m", "pip", "install", "--quiet", "meson", "mako", "pyyaml"], check=True)
 
     if args.clean and CACHE_ROOT.exists():
         shutil.rmtree(CACHE_ROOT)
@@ -824,6 +844,10 @@ def main() -> None:
         M2A_REF, src_copy,
         ignore=shutil.ignore_patterns(".git", ".cache", "build", "build-*", "*.o"),
     )
+    if 'm2a_nv12.h' not in (src_copy / "src/plugin/M2AResources.m").read_text() and M2A_BASE_PATCH.is_file():
+        subprocess.run(["patch", "--silent", "--batch", "--fuzz=0", "-p1", "-i", str(M2A_BASE_PATCH)], cwd=src_copy, check=True)
+    if not (src_copy / "src/plugin/m2a_nv12.h").is_file():
+        (src_copy / "src/plugin/m2a_nv12.h").write_text(M2A_NV12_P010_H)
 
     # 2a. Patch m2a_ios_abi.h defaults & ios_adreno.c for IOAccelerator / AGXAccelerator (0x4147 / NTNL / v2)
     ios_abi_h = src_copy / "include/m2a/m2a_ios_abi.h"

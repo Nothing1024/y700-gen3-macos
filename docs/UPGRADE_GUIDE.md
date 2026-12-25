@@ -32,7 +32,7 @@ git pull --ff-only origin main
 # 2. 更新内核归档与 prelink（若本次更新包含内核驱动改动）
 cd ../refs/UniXNU
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
-env -u SDKROOT ./unixnu kernel -D ../../y700-gen3-macos --os macos-27
+env -u SDKROOT ./unixnu build kernel -D ../../y700-gen3-macos --os macos-27
 
 # 3. 重编 UX/系统工具并运行全量宿主机单元测试
 cd ../../y700-gen3-macos

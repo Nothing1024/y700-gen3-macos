@@ -1,0 +1,16 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -752,7 +752,13 @@
+   unsigned edge = 0;
+   PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
+   if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {
++#if defined(TB321FU_NOTIFY_TIMING)
++    tb321fu_cpu_mark (8, 0);
++#endif
+     ml_cpu_init_completed ();
++#if defined(TB321FU_NOTIFY_TIMING)
++    tb321fu_cpu_mark (8, 1);
++#endif
+     armcpu_cpu_init_completed = 1;
+   }
+   thread_terminate (current_thread ());

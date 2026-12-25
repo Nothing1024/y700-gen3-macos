@@ -659,6 +659,30 @@ def main() -> None:
     clangxx = run_capture(["xcrun", "--sdk", "macosx", "--find", "clang++"], env=env)
 
     args.stage.mkdir(parents=True, exist_ok=True)
+    # Auto-bootstrap Mesa 85fda3b36405 compiler static libs (or reuse ../refs/UniXNU/build/mesa-tu-macos27)
+    def _mesa_ready(bdir: Path) -> bool:
+        return (
+            bdir.is_dir()
+            and all((bdir / rel).is_file() and (bdir / rel).stat().st_size > 0 for rel in MESA_COMPILER_LIBS)
+            and (bdir / "src/compiler/nir/libnir.a").stat().st_size >= 1_000_000
+        )
+
+    if not _mesa_ready(args.mesa_build):
+        alt_mesa = UNIXNU / "refs/UniXNU/build/mesa-tu-macos27"
+        alt_src = UNIXNU / "refs/UniXNU/.cache/mesa-work"
+        if args.mesa_build == DEFAULT_MESA_BUILD and _mesa_ready(alt_mesa) and alt_src.is_dir():
+            print(f"[OK] Reusing UniXNU Mesa arm64e build at {alt_mesa}", flush=True)
+            args.mesa_build = alt_mesa
+            if not args.mesa_src.is_dir():
+                args.mesa_src = alt_src
+        else:
+            mesa_helper = HERE.with_name("build-tb321fu-mesa-compiler.py")
+            subprocess.run(
+                [sys.executable, str(mesa_helper), "--mesa-src", str(args.mesa_src), "--mesa-build", str(args.mesa_build)],
+                env=env,
+                check=True,
+            )
+
     rust_lib, rust_rec = build_rust_authenticated(
         args.native_metal, llvm_prefix, sdk, clang, clangxx, args.stage, env
     )

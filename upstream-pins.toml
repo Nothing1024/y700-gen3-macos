@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Exact live-verified upstream git repositories and commit SHAs for TB321FU macOS 27.3 (26C5035r, Wave 6).
+# Verify local checkouts:  python3 scripts/sync-tb321fu-deps.py --check
+# Clone & checkout all:    python3 scripts/sync-tb321fu-deps.py --sync
+
+schema_version = 1
+target_os = "macos-27.3-26C5035r"
+
+[[repo]]
+name = "UniXNU"
+path = "refs/UniXNU"
+git = "https://github.com/UniXNU/UniXNU.git"
+commit = "7b1237932be1c66c85b39ddb702e1473deb1cc3b"
+role = "Core XNU 12377 build/prelink/userdata/payload framework"
+
+[[repo.submodules]]
+path = "drivers/DarwinBoot"
+commit = "59fcf5d493a579d1a8a81b758a06686ff23f3910"
+
+[[repo.submodules]]
+path = "kits/VerifiedRoot"
+commit = "974f043d0c71ba2e60331483a41c6c6d35274ee3"
+
+[[repo]]
+name = "UniXNU-sm8650-common"
+path = "refs/UniXNU-sm8650-common"
+git = "https://github.com/loolooc/UniXNU-sm8650-common.git"
+commit = "0ecf7ae0e65eae5f1771edf2c94d93b09b3cf0ef"
+role = "SM8650 common DTS, kernel config fragment, and base SoC patches"
+
+[[repo]]
+name = "UniXNU-qvanise"
+path = "refs/UniXNU-qvanise"
+git = "https://github.com/VeloXNU/UniXNU-qvanise.git"
+commit = "c872724ab251870d8cd5a2a6e4a2b5e029c3fb7b"
+role = "SM8650 Adreno 750 GMU/HWSCHED/RPMh reference sources"
+
+[[repo]]
+name = "UniXNU-sheng"
+path = "refs/UniXNU-sheng"
+git = "https://github.com/UniXNU/UniXNU-sheng.git"
+commit = "639d6a008625ea9c47c5f1f59cc43bbc1641c5fb"
+role = "Shared QMP/GLINK/SMEM/GPR, ShengEthernet, QcomIris, Ath12k recipe, and ShengAudio HAL"
+
+[[repo]]
+name = "UniXNU-caihong"
+path = "refs/UniXNU-caihong"
+git = "https://github.com/breezeczz/UniXNU-caihong.git"
+commit = "d6e55af82d1837190fa1b8ce22e22ba328f6c66d"
+role = "PadAudioReach and Iris33 / Wi-Fi / Bluetooth TTY patches"
+
+[[repo]]
+name = "NativeMetal"
+path = "refs/NativeMetal"
+git = "https://github.com/UniXNU/NativeMetal.git"
+commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+role = "NativeMetal V2 (NativeAdrenoMetal.bundle, AIR -> NIR -> IR3, zero Vulkan/Turnip)"
+
+[[repo]]
+name = "ShengUfs"
+path = "refs/ShengUfs"
+git = "https://github.com/UniXNU/ShengUfs.git"
+commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
+role = "UFS 4.0 host controller driver (patched with shengufs-tb321fu-dualboot-zerocopy.patch)"
+
+[[repo]]
+name = "Ath12kWifi"
+path = "refs/Ath12kWifi"
+git = "https://github.com/UniXNU/Ath12kWifi.git"
+commit = "61c3fac122ccfdc54c4adc70eae93c545918928c"
+role = "WCN7850 Wi-Fi 7 kernel driver and 4 KiB-signed unixnu-wpa_supplicant"
+
+[[repo]]
+name = "QcaBluetooth"
+path = "refs/QcaBluetooth"
+git = "https://github.com/UniXNU/QcaBluetooth.git"
+commit = "a47409377c4f150fa8a92e5c6199a1c9bb376e2b"
+role = "WCN7850 Bluetooth H4 / UART.SK transport"
+
+[[repo]]
+name = "mu-silicium"
+path = "mu-silicium"
+git = "https://github.com/UniXNU/uefi-sheng.git"
+commit = "e0dcc1144a02979a356271fa620bddb945475460"
+role = "Project Silicium UEFI tree (overlaid with firmware/mu-silicium/ tb321fuPkg)"
+
+[[repo.submodules]]
+path = "Mu_Basecore"
+git = "https://github.com/microsoft/mu_basecore.git"
+commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+
+[[repo.submodules]]
+path = "Common/Mu"
+commit = "eca36fd2f865dd5aa56fc58aada72a8c0419eac4"
+
+[[repo.submodules]]
+path = "Common/Mu_OEM_Sample"
+commit = "f3477718565919e943684c1e75bcbf9760952934"
+
+[[repo]]
+name = "mesa-compiler"
+path = ".cache/nm-mesa-85fda3b36405"
+git = "https://gitlab.freedesktop.org/mesa/mesa.git"
+mirror = "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+optional_in_check = true
+role = "Mesa NIR + Freedreno IR3 static compiler archives (auto-bootstrapped by build-tb321fu-mesa-compiler.py)"
+
+[[repo]]
+name = "metal2adreno"
+path = "refs/metal2adreno"
+git = "https://github.com/VeloXNU/metal2adreno.git"
+commit = "3060954be3ac012cf36ae99281feca6af5db629e"
+optional_in_check = true
+role = "Optional fallback Metal2Adreno GPU plugin (--metal-backend m2a; default Wave 6 backend is NativeMetal V2)"

@@ -1,6 +1,9 @@
 # Copy this file to `local.toml` and adjust paths to match your local UniXNU workspace layout.
 # `local.toml` is gitignored.
 
+[options]
+uefi = "../mu-silicium"
+
 [[source]]
 name = "sm8650"
 kind = "soc"

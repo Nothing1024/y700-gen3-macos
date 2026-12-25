@@ -140,7 +140,9 @@ y700-gen3-macos/
 ├── configs/tb321fu_macos_defconfig    # arm64e 4K 内核 defconfig
 ├── docs/                              # 分层用户教程与技术文档（0→1 装机 / 纯 boot / 双系统 / 无损升级 / FAQ救砖 / 踩坑清单）
 ├── dts/tb321fu.dts                    # TB321FU 设备树（实机 DTB/iomem 核验）
-├── feeds.toml / unixnu.lock           # 上游 SoC 与开源依赖锁版本
+├── feeds.toml / unixnu.lock           # 上游 SoC 与 Apple 开源依赖锁版本
+├── firmware/mu-silicium/              # TB321FU UEFI 板级包（Platforms/Lenovo/tb321fuPkg 与 Resources/Configs/tb321fu.toml）
+├── upstream-pins.toml                 # Wave 6 实机验证的全部上游仓库 URL 与精确 commit 锁定表（由 sync-tb321fu-deps.py 校验/检出）
 ├── local.toml.example                 # 本地 UniXNU 工作区覆盖模板（复制为 local.toml）
 ├── proprietary-files.txt              # 需自提取的专有固件清单与 SHA-256 校验值
 ├── package/                           # 板级内核驱动与协议实现（显示/触控/GPU胶水/电池/温控/音频/Iris33/Wi-Fi/BT/USB/UFS策略）
@@ -148,13 +150,17 @@ y700-gen3-macos/
 │   └── gpu_gen/README.md              # Adreno 750v2 固件头文件生成说明（二进制不入库）
 ├── patches/
 │   ├── xnu-12377/                     # XNU 12377.121.6 (macOS 27.3) 37 项板级补丁与 series
-│   ├── iris33/                        # QcomIris 编解码修复补丁
+│   ├── iris33/                        # QcomIris VPU 3.3 全部 4 项编解码与 HFI 队列补丁
+│   ├── bluetooth/                     # QcaBluetooth TTY 传输补丁
+│   ├── wifi/                          # WifiFirmware 数据卷固件读取补丁
+│   ├── nativemetal/ & mesa/           # NativeMetal V2 与 Mesa 85fda3b36405 IR3 纯 C11 补丁
+│   ├── metal2adreno/                  # 可选 Metal2Adreno (--metal-backend m2a) 基础适配补丁
 │   ├── shengufs-tb321fu-dualboot-zerocopy.patch  # ShengUfs sda17 硬锁 + 双系统安全补丁
-│   └── xnu/                           # ArmCpu / GPU SMMU 交接 / WCN 只读查询辅助补丁
-├── scripts/                           # 内核构建、NativeMetal/M2A 构建、固件/传感器暂存、只读体检、防呆纯 boot、12 项护栏刷盘与 AVB 双系统打包脚本
+│   └── xnu/ & cpu/                    # ArmCpu / GPU SMMU 交接 / WCN 只读查询与可选诊断补丁
+├── scripts/                           # 内核构建、NativeMetal/M2A 构建、固件/传感器提取、离线 GPT 规划与纯 RAM 切换、只读体检、12 项护栏刷盘与 AVB 双系统打包脚本
 │   ├── *-26C5035r.json                # macOS 27.3 26C5035r 符号/类 ABI 夹具
 │   └── policies/macos-27.3-26C5035r/  # VerifiedRoot 公开公钥锚点（VROOTKEY）与三窗口签名头
-└── tools/                             # 用户态工具与守护进程（diagd / bench / rotated / osk / status / thermald / video-service / wifi-kick / persist / bt-probe / apfs_boot_util）
+└── tools/                             # 用户态工具、守护进程与离线 GPT 纯 RAM 引导桩（tb321fu-gpt-ramrec / diagd / bench / rotated / osk / status / thermald / video-service / wifi-kick / persist / bt-probe / apfs_boot_util）
 ```
 
 ---
@@ -167,19 +173,20 @@ y700-gen3-macos/
 
 ```text
 workspace/
-├── y700-gen3-macos/              # 本仓库
-├── mu-silicium/                  # UEFI 固件树（含 Platforms/Lenovo/tb321fuPkg 与 Mu_Basecore）
+├── y700-gen3-macos/              # 本仓库（内置 firmware/mu-silicium/ tb321fuPkg 与 upstream-pins.toml）
+├── mu-silicium/                  # UEFI 固件树（UniXNU/uefi-sheng @ e0dcc11 + Mu_Basecore @ cfb9372，自动覆盖 tb321fuPkg）
 ├── vendor_blobs/staged/          # 按 proprietary-files.txt 自提取的专有固件
 ├── clt-ios-toolchain/            # iPhoneOS.sdk（如未安装完整 Xcode，可通过 UNIXNU_IOS_SDKROOT 指定）
-└── refs/
-    ├── UniXNU/                   # UniXNU 核心框架
-    ├── UniXNU-sm8650-common/     # SM8650 SoC 通用配置与补丁
-    ├── UniXNU-qvanise/           # SM8650 Adreno 750 / GMU 参考实现
-    ├── Metal2Adreno/             # Metal2Adreno 源码
-    ├── ShengUfs/                 # UFS 驱动
-    ├── Ath12kWifi/               # WCN7850 Wi-Fi 驱动与 wpa_supplicant
-    ├── QcaBluetooth/             # WCN7850 Bluetooth 驱动
-    └── QcomIris/                 # Iris33 视频解码驱动
+└── refs/                         # 由 `python3 scripts/sync-tb321fu-deps.py --sync` 一键检出精确 commit：
+    ├── UniXNU/                   # UniXNU 核心框架（7b12379）
+    ├── UniXNU-sm8650-common/     # SM8650 SoC 通用配置与补丁（0ecf7ae）
+    ├── UniXNU-qvanise/           # SM8650 Adreno 750 / GMU 参考实现（c872724）
+    ├── UniXNU-sheng/             # QMP/GLINK/SMEM/GPR、ShengEthernet、QcomIris 与 ShengAudio HAL（639d6a0）
+    ├── UniXNU-caihong/           # PadAudioReach 与 Iris33 / Wi-Fi / Bluetooth TTY 补丁（d6e55af）
+    ├── NativeMetal/              # NativeMetal V2 源码（7b8620c；Mesa 85fda3b36405 自动拉取构建）
+    ├── ShengUfs/                 # UFS 驱动（8f7ea0f）
+    ├── Ath12kWifi/               # WCN7850 Wi-Fi 驱动与 wpa_supplicant（61c3fac）
+    └── QcaBluetooth/             # WCN7850 Bluetooth 驱动（a474093）
 ```
 
 ### 2. 环境准备与固件提取
@@ -188,32 +195,37 @@ workspace/
    ```sh
    cp local.toml.example local.toml
    ```
-2. **提取本机固件与准备救砖底线**（详见 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 顶部「外部材料准备清单」）：
-   - 从已 Root 的本机原厂 Android（`/vendor/firmware`、`/vendor/firmware_mnt/image`、`/vendor/bt_firmware/image`）或同版本官方固件包提取 [`proprietary-files.txt`](proprietary-files.txt) 中的 18 个专有文件放入 `../vendor_blobs/staged/` 并核对 SHA-256；可选提取 `/vendor/etc/sensors/config/` 下 14 份 Kirby 传感器 JSON 至 `../vendor_blobs/vendor_extracted/etc/sensors/config/` 以启用原生 ALS 自动亮度与 IMU；
+2. **一键提取本机固件与准备救砖底线**（详见 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 顶部「外部材料准备清单」）：
+   - 运行 `python3 scripts/extract-tb321fu-blobs.py --serial <DEVICE_SERIAL>` 从已 Root 的本机原厂 Android 只读拉取 [`proprietary-files.txt`](proprietary-files.txt) 中的全部 24 个专有固件（自动合并 PIL 分段 `adsp.mbn` / `adsp_dtb.mbn` 并校验 SHA-256）以及 `/vendor/etc/sensors/config/` 下的 14 份 Kirby 传感器 JSON（也可配合 `--stock-image-dir` 从官方 9008 固件包离线提取）；
    - **强烈建议在改写 `sda17` 分区表前提前备好同版本官方 9008 线刷包**作为终极救砖底线（正常流程不会直接刷 9008 包，日常纯 `fastboot boot` 也无需使用）。
 3. 生成本地 Adreno 750v2 固件头文件（`.gitignore` 已忽略，不会入库）：
    ```sh
    python3 scripts/stage-tb321fu-adreno-fw.py
    ```
 
-### 3. 构建内核与用户态组件
+### 3. 构建 UEFI、内核、VerifiedRoot 系统卷与用户态组件
 
 ```sh
-# 1) 配置 macOS 27.3 (26C5035r) arm64e 目标
+# 0) 同步锁定版上游依赖并构建 TB321FU UEFI (SILICIUM_UEFI.fd + TianoCompress)
+python3 scripts/sync-tb321fu-deps.py --sync
+env -u SDKROOT python3 scripts/build-tb321fu-uefi.py
+
+# 1) 配置并构建 macOS 27.3 (26C5035r) arm64e 内核（自动暂存 QcomIris / QcaBluetooth / Ath12kWifi）
 cd ../refs/UniXNU
-./unixnu defconfig tb321fu_macos_defconfig -D ../../y700-gen3-macos --os macos-27
-
-# 2) 拉取 IPSW 摘要 / 构建内核与 userdata root 镜像
-#    如仅安装了 Command Line Tools，请设置 UNIXNU_IOS_SDKROOT 与 LLVM PATH
-export UNIXNU_IOS_SDKROOT="$(cd ../.. && pwd)/clt-ios-toolchain/iPhoneOS.sdk"
+# 如仅安装了 Command Line Tools，请设置 UNIXNU_IOS_SDKROOT
+# export UNIXNU_IOS_SDKROOT="$(cd ../.. && pwd)/clt-ios-toolchain/iPhoneOS.sdk"
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
-./unixnu build kernel --os macos-27
-./unixnu build userdata --os macos-27
+./unixnu defconfig tb321fu_macos_defconfig -D ../../y700-gen3-macos --os macos-27
+env -u SDKROOT ./unixnu build kernel --os macos-27
 
-# 3) 构建 NativeAdrenoMetal.bundle（默认主栈，首次构建无需 --seed-pack）、用户态 UX 工具与 Wi-Fi 运行时
+# 2) 生成并 RSA-3072 验签三张 .vroot 块哈希表（OS / SystemOS / App），构建精确 17,603,493,888 B userdata-root.img
 cd ../../y700-gen3-macos
+env -u SDKROOT python3 scripts/make-tb321fu-macos27-vroots.py --build-userdata
+
+# 3) 构建 NativeAdrenoMetal.bundle（自动引导 Mesa 85fda3b36405 编译器静态库）、用户态 UX/Gate-2 运行时与 Wi-Fi 运行时
 env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py
 env -u SDKROOT python3 scripts/build-tb321fu-ux-tools.py
+env -u SDKROOT python3 scripts/stage-tb321fu-gate2-runtime.py
 env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
 ```
 

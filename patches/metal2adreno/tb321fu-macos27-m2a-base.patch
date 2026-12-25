@@ -1,0 +1,417 @@
+diff --git a/src/air/air_to_nir.c b/src/air/air_to_nir.c
+index 33df654..0a48f67 100644
+--- a/src/air/air_to_nir.c
++++ b/src/air/air_to_nir.c
+@@ -5998,6 +5998,11 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
+          saw_null = true;
+          continue;
+       }
++      /* A constant expression (including a bitcast of an inline sampler)
++       * is materialised on first use. Its absence from the map cannot
++       * indicate a loop back edge. air_get caches it for the edge pass. */
++      if (air_value_as_constant(in->operands[k]) && !air_get(c, in->operands[k]))
++         return false;
+       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+       if (!e) {
+          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
+diff --git a/src/compiler/m2a_shader_cache.c b/src/compiler/m2a_shader_cache.c
+index 3355545..d4a813b 100644
+--- a/src/compiler/m2a_shader_cache.c
++++ b/src/compiler/m2a_shader_cache.c
+@@ -597,8 +597,18 @@ read_secure_cache_file(const char *cache_dir,
+         return st;
+     }
+ 
++#ifdef __APPLE__
++    close(dir_fd);
++    char full_path[1024];
++    int pn = snprintf(full_path, sizeof(full_path), "%s/%s", cache_dir, filename);
++    if (pn <= 0 || (size_t)pn >= sizeof(full_path)) {
++        return M2A_ERR_BOUNDS;
++    }
++    int fd = open(full_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++#else
+     int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+     close(dir_fd);
++#endif
+     if (fd < 0) {
+         return is_sandbox_deny_errno(errno) ? M2A_ERR_UNSUPPORTED : M2A_ERR_IO;
+     }
+@@ -660,6 +670,40 @@ atomic_write_cache_file(const char *cache_dir,
+         return (st == M2A_ERR_UNSUPPORTED) ? M2A_OK : st;
+     }
+ 
++#ifdef __APPLE__
++    close(dir_fd);
++    char tmp_path[1024];
++    char final_path[1024];
++    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/%s", cache_dir, tmp_name);
++    int fn = snprintf(final_path, sizeof(final_path), "%s/%s", cache_dir, final_name);
++    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path) || fn <= 0 || (size_t)fn >= sizeof(final_path)) {
++        return M2A_ERR_BOUNDS;
++    }
++    (void)unlink(tmp_path);
++    int fd = open(tmp_path,
++                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
++                  0600);
++    if (fd < 0) {
++        int err = errno;
++        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
++    }
++
++    st = write_all_fd(fd, blob, blob_len);
++    if (close(fd) != 0 && st == M2A_OK) {
++        st = M2A_ERR_IO;
++    }
++    if (st != M2A_OK) {
++        (void)unlink(tmp_path);
++        return st;
++    }
++
++    if (rename(tmp_path, final_path) != 0) {
++        int err = errno;
++        (void)unlink(tmp_path);
++        return is_sandbox_deny_errno(err) ? M2A_OK : M2A_ERR_IO;
++    }
++    return M2A_OK;
++#else
+     (void)unlinkat(dir_fd, tmp_name, 0);
+     int fd = openat(dir_fd, tmp_name,
+                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+@@ -688,6 +732,7 @@ atomic_write_cache_file(const char *cache_dir,
+     }
+     close(dir_fd);
+     return M2A_OK;
++#endif
+ }
+ 
+ m2a_status_t
+@@ -759,7 +804,9 @@ m2a_shader_cache_store(const char *cache_dir,
+  * Persistent Negative Shader Compile Cache (<hex_hash>.fail)
+  * -------------------------------------------------------------------------- */
+ 
+-#define M2A_NEG_CACHE_FORMAT_VER 3u
++/* Retry results from compilers without constant pointer phi resolution.
++ * The positive cache and offline pack format remain ABI 11. */
++#define M2A_NEG_CACHE_FORMAT_VER 4u
+ 
+ struct m2a_neg_cache_entry {
+     uint32_t magic;
+diff --git a/src/plugin/CMakeLists.txt b/src/plugin/CMakeLists.txt
+index 20d6fb8..b5a970d 100644
+--- a/src/plugin/CMakeLists.txt
++++ b/src/plugin/CMakeLists.txt
+@@ -35,6 +35,7 @@ target_link_libraries(Metal2Adreno
+         "-framework Foundation"
+         "-framework IOKit"
+         "-framework IOSurface"
++        "-framework Accelerate"
+         "-framework CoreFoundation"
+ )
+ 
+diff --git a/src/plugin/M2ACommandQueue.m b/src/plugin/M2ACommandQueue.m
+index 605365c..0a57454 100644
+--- a/src/plugin/M2ACommandQueue.m
++++ b/src/plugin/M2ACommandQueue.m
+@@ -8202,6 +8202,22 @@ - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)
+     }
+ }
+ 
++- (void)setFragmentTexture:(id<MTLTexture>)texture
++            atTextureIndex:(NSUInteger)texIndex
++              samplerState:(id<MTLSamplerState>)sampler
++            atSamplerIndex:(NSUInteger)sampIndex {
++    [self setFragmentTexture:texture atIndex:texIndex];
++    [self setFragmentSamplerState:sampler atIndex:sampIndex];
++}
++
++- (void)setVertexTexture:(id<MTLTexture>)texture
++          atTextureIndex:(NSUInteger)texIndex
++            samplerState:(id<MTLSamplerState>)sampler
++          atSamplerIndex:(NSUInteger)sampIndex {
++    [self setVertexTexture:texture atIndex:texIndex];
++    [self setVertexSamplerState:sampler atIndex:sampIndex];
++}
++
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+     [self _bindStageSampler:sampler atIndex:index stages:MTLRenderStageVertex];
+     if (M2A_TRACE_ENABLED() && index < 16u) {
+diff --git a/src/plugin/M2ADevice.m b/src/plugin/M2ADevice.m
+index 9d39b2f..c890ddd 100644
+--- a/src/plugin/M2ADevice.m
++++ b/src/plugin/M2ADevice.m
+@@ -1323,12 +1323,14 @@ void m2a_plugin_maybe_log_perf(id<MTLDevice> dev) {
+ #ifdef M2A_ENABLE_COMPILER
+     uint32_t comp = (uint32_t)atomic_load_explicit(&st->compile_calls, memory_order_relaxed);
+     uint32_t hits = (uint32_t)atomic_load_explicit(&st->compile_hits, memory_order_relaxed);
++    uint32_t pack = (uint32_t)atomic_load_explicit(&st->pack_hits, memory_order_relaxed);
++    uint32_t disk = (uint32_t)atomic_load_explicit(&st->disk_hits, memory_order_relaxed);
+     uint64_t total_us = (uint64_t)atomic_load_explicit(&st->compile_total_us, memory_order_relaxed);
+     uint64_t fc_us = (uint64_t)atomic_load_explicit(&st->fc_extract_us, memory_order_relaxed);
+     uint64_t max_us = (uint64_t)atomic_load_explicit(&st->compile_max_us, memory_order_relaxed);
+ #else
+     uint32_t comp = 0u;
+-    uint32_t hits = 0u;
++    uint32_t hits = 0u, pack = 0u, disk = 0u;
+     uint64_t total_us = 0ULL;
+     uint64_t fc_us = 0ULL;
+     uint64_t max_us = 0ULL;
+@@ -1347,6 +1349,12 @@ void m2a_plugin_maybe_log_perf(id<MTLDevice> dev) {
+             target = i + 2u;
+         }
+     }
++    target += (comp > 0u);
++    /* Record cache use even when no compiler work crosses a time threshold. */
++    for (uint32_t n = 1u; n <= 128u; n *= 4u) {
++        target += (pack >= n);
++        target += (disk >= n);
++    }
+     uint32_t cur = (uint32_t)atomic_load_explicit(&st->perf_log_stage, memory_order_relaxed);
+     while (target > cur) {
+         uint_fast32_t expected = (uint_fast32_t)cur;
+@@ -1367,8 +1375,8 @@ void m2a_plugin_maybe_log_perf(id<MTLDevice> dev) {
+ #endif
+             char line[256];
+             snprintf(line, sizeof(line),
+-                     "M2A_PERF pid=%d comp=%u hits=%u ms=%llu fc_ms=%llu max_ms=%llu max_fn=%s mir=%u",
+-                     (int)getpid(), comp, hits, (unsigned long long)ms,
++                     "M2A_PERF pid=%d comp=%u hits=%u pack=%u disk=%u ms=%llu fc_ms=%llu max_ms=%llu max_fn=%s mir=%u",
++                     (int)getpid(), comp, hits, pack, disk, (unsigned long long)ms,
+                      (unsigned long long)fc_ms, (unsigned long long)max_ms,
+                      max_fn, mir);
+             m2a_plugin_send_log_note_async(dev, line);
+@@ -2252,9 +2260,9 @@ - (instancetype)initWithAcceleratorPort:(unsigned int)port {
+                          strstr(prog, "Service") != NULL));
+ #endif
+         if (is_compositor) {
+-            dev_cfg.bo_pool_max_bytes = 768ULL * 1024ULL * 1024ULL;
+-            st->surface_cache_max_bytes = 640ULL * 1024ULL * 1024ULL;
+-            st->surface_cache_max_entries = 512u;
++            dev_cfg.bo_pool_max_bytes = 384ULL * 1024ULL * 1024ULL;
++            st->surface_cache_max_bytes = 256ULL * 1024ULL * 1024ULL;
++            st->surface_cache_max_entries = 256u;
+             st->nocopy_mirror_max_bytes = 4ULL * 1024ULL * 1024ULL;
+         } else if (is_snapshot_svc) {
+             dev_cfg.bo_pool_max_bytes = 2ULL * 1024ULL * 1024ULL;
+@@ -2565,8 +2573,8 @@ - (instancetype)initWithAcceleratorPort:(unsigned int)port {
+                 const char *cdir = "-";
+ #endif
+                 char openLine[160];
+-                snprintf(openLine, sizeof(openLine), "M2A_OPEN prog=%.24s port=%u cache=%.64s pk=%llu",
+-                         pname ? pname : "?", port, cdir, (unsigned long long)pkCnt);
++                snprintf(openLine, sizeof(openLine), "M2A_OPEN prog=%.24s port=%u pk=%llu cache=%.64s",
++                         pname ? pname : "?", port, (unsigned long long)pkCnt, cdir);
+                 m2a_device_send_log_note(st->core_dev, openLine);
+                 char cacheLine[192];
+                 snprintf(cacheLine, sizeof(cacheLine),
+diff --git a/src/plugin/M2APlugin.h b/src/plugin/M2APlugin.h
+index 6945c22..973f180 100644
+--- a/src/plugin/M2APlugin.h
++++ b/src/plugin/M2APlugin.h
+@@ -287,6 +287,8 @@ struct m2a_plugin_device_state {
+     uint32_t                 mem_shader_cap;
+     atomic_uint_fast32_t     compile_calls;
+     atomic_uint_fast32_t     compile_hits;
++    atomic_uint_fast32_t     pack_hits;
++    atomic_uint_fast32_t     disk_hits;
+     atomic_uint_fast64_t     compile_total_us;
+     atomic_uint_fast64_t     fc_extract_us;
+     atomic_uint_fast64_t     compile_max_us;
+diff --git a/src/plugin/M2AResources.m b/src/plugin/M2AResources.m
+index 2de6bbe..6b3f454 100644
+--- a/src/plugin/M2AResources.m
++++ b/src/plugin/M2AResources.m
+@@ -1,4 +1,5 @@
+ #include "M2APlugin.h"
++#include "m2a_nv12.h"
+ #include "hw/a7xx/a7xx_pm4.h"
+ 
+ #include <dirent.h>
+@@ -1789,7 +1790,27 @@ - (instancetype)initWithDevice:(id<MTLDevice>)device
+         const struct m2a_chip_info *chip =
+             (st && st->core_dev) ? m2a_device_chip_info(st->core_dev) : NULL;
+ 
+-        _hwFormat = m2a_a7xx_format_from_mtl(_pixelFormat);
++        // 21H461 backboardd supplies texture 500 as a single two-plane
++        // IOSurface. Sampling a BGRA view of the original allocation would
++        // make the GPU read past the end of both planes.
++        const BOOL nv12 = iosurface && (NSUInteger)_pixelFormat == 500u;
++        if (nv12) {
++            const uint32_t fourcc = IOSurfaceGetPixelFormat(iosurface);
++            if ((fourcc != M2A_420F && fourcc != M2A_420V) || iosPlaneCount != 2u ||
++                plane != 0 || buffer || bufferOffset || _depth != 1u || _sampleCount != 1u ||
++                _mipmapLevelCount != 1u || _arrayLength != 1u || _textureType != MTLTextureType2D ||
++                !_width || !_height || ((_width | _height) & 1u) || _width > 16384u || _height > 16384u ||
++                _width > IOSurfaceGetWidthOfPlane(iosurface, 0) ||
++                _height > IOSurfaceGetHeightOfPlane(iosurface, 0) ||
++                _width/2u > IOSurfaceGetWidthOfPlane(iosurface, 1) ||
++                _height/2u > IOSurfaceGetHeightOfPlane(iosurface, 1) ||
++                (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0u) {
++                if (st) m2a_device_send_log_note(st->core_dev,"M2A_FAIL NV12 shape or unsupported write");
++                [self release];
++                return nil;
++            }
++        }
++        _hwFormat = nv12 ? M2A_FMT_BGRA8_UNORM : m2a_a7xx_format_from_mtl(_pixelFormat);
+         const struct a7xx_format_hw_info *fi = a7xx_get_format_info(_hwFormat);
+         BOOL isDS = (fi && (fi->is_depth || fi->is_stencil));
+         BOOL isCompressed = (fi && fi->is_compressed);
+@@ -1838,7 +1859,11 @@ - (instancetype)initWithDevice:(id<MTLDevice>)device
+         }
+         BOOL useUnalignedIosShadow = NO;
+         uint32_t origPitch = td.explicit_pitch;
+-        if (iosurface != NULL && td.explicit_pitch != 0u &&
++        if (nv12) {
++            useUnalignedIosShadow = YES;
++            origPitch = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
++            td.explicit_pitch = 0u; // derive BGRA pitch from width, never reuse luma pitch
++        } else if (iosurface != NULL && td.explicit_pitch != 0u &&
+             ((td.explicit_pitch & 63u) != 0u) &&
+             _mipmapLevelCount == 1u && _arrayLength == 1u && _depth == 1u && !isDS) {
+             useUnalignedIosShadow = YES;
+@@ -1862,6 +1887,14 @@ - (instancetype)initWithDevice:(id<MTLDevice>)device
+             _hasHwLayout = YES;
+         }
+ 
++        if (nv12) {
++            if (!_hasHwLayout || _hwLayout.tile_mode != A7XX_TILE_LINEAR ||
++                _hwLayout.pitch0 < _width * 4u || !st || !st->core_dev || !origPitch) {
++                [self release];
++                return nil;
++            }
++            _bufferBytesPerRow = _hwLayout.pitch0;
++        }
+         m2a_status_t allocSt = M2A_OK;
+         if (iosurface) {
+             _iosurface = (IOSurfaceRef)CFRetain(iosurface);
+@@ -1889,13 +1922,23 @@ - (instancetype)initWithDevice:(id<MTLDevice>)device
+                     totalBytes = 4096ULL;
+                 }
+                 allocSt = m2a_plugin_acquire_unaligned_ios_shadow(device, iosurface,
+-                                                                  (uint32_t)plane,
++                                                                  nv12 ? UINT32_MAX : (uint32_t)plane,
+                                                                   (uint32_t)_hwLayout.pitch0,
+                                                                   totalBytes,
+                                                                   &_unalignedIosEntry);
+                 if (allocSt == M2A_OK && _unalignedIosEntry && _unalignedIosEntry->bo) {
+                     _bo = m2a_bo_retain(_unalignedIosEntry->bo);
+                     [self syncFromUnalignedIOSurface];
++                    if (nv12) {
++                        pthread_mutex_lock(&_unalignedIosEntry->io_lock);
++                        const bool ready = _unalignedIosEntry->seed_valid;
++                        pthread_mutex_unlock(&_unalignedIosEntry->io_lock);
++                        if (!ready) {
++                            m2a_device_send_log_note(st->core_dev, "M2A_FAIL NV12 initial sync");
++                            [self release];
++                            return nil;
++                        }
++                    }
+                 }
+             } else if (st && st->core_dev) {
+                 uint32_t sid = IOSurfaceGetID(iosurface);
+@@ -2139,6 +2182,33 @@ - (void)syncFromUnalignedIOSurface {
+         pthread_mutex_unlock(&_unalignedIosEntry->io_lock);
+         return;
+     }
++    if ((NSUInteger)_pixelFormat == 500u) {
++        bool ok = planeCnt == 2u && m2a_nv12_to_bgra(IOSurfaceGetPixelFormat(_iosurface),
++            _width, _height, IOSurfaceGetBaseAddress(_iosurface), surfBytes,
++            IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0),
++            IOSurfaceGetBaseAddressOfPlane(_iosurface, 1), IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1),
++            gpuBase, gpuPitch, boLimit);
++        (void)IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
++        const bool first = !_unalignedIosEntry->seed_valid;
++        if (ok) {
++            m2a_bo_sync_cache(_bo, 0, _height * gpuPitch, M2A_CACHE_CLEAN);
++            _unalignedIosEntry->synced_seed = curSeed;
++        }
++        _unalignedIosEntry->seed_valid = ok;
++        pthread_mutex_unlock(&_unalignedIosEntry->io_lock);
++        if (!ok || first) {
++            struct m2a_plugin_device_state *st = m2a_plugin_device_state_for(_device);
++            if (st) {
++                char note[119];
++                snprintf(note, sizeof note, "%s %ux%u source=%zu pitch=%llu bytes=%llu",
++                         ok ? "M2A_NV12" : "M2A_FAIL NV12",
++                         (unsigned)_width, (unsigned)_height, surfBytes,
++                         (unsigned long long)gpuPitch, (unsigned long long)boLimit);
++                m2a_device_send_log_note(st->core_dev, note);
++            }
++        }
++        return;
++    }
+     const uint8_t *src = (const uint8_t *)((planeCnt > 0u)
+                                               ? IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane)
+                                               : IOSurfaceGetBaseAddress(_iosurface));
+@@ -2165,6 +2235,7 @@ - (void)syncFromUnalignedIOSurface {
+ }
+ 
+ - (void)syncToUnalignedIOSurface {
++    if ((NSUInteger)_pixelFormat == 500u) return; // the two-plane source is read-only
+     if (!_unalignedIosShadow || !_iosurface || !_bo || !_unalignedIosEntry ||
+         _unalignedIosPitch == 0u || _height == 0u) {
+         return;
+@@ -3081,6 +3152,14 @@ - (MTLFunctionType)_lookupFunctionType:(NSString *)functionName found:(BOOL *)ou
+     return fnObj;
+ }
+ 
++- (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
++                        constantValues:(MTLFunctionConstantValues *)constantValues
++                       pipelineLibrary:(id)pipelineLibrary
++                                 error:(NSError **)error {
++    (void)pipelineLibrary;
++    return [self newFunctionWithName:functionName constantValues:constantValues error:error];
++}
++
+ - (void)newFunctionWithName:(NSString *)functionName
+              constantValues:(MTLFunctionConstantValues *)constantValues
+           completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler {
+@@ -3596,19 +3675,19 @@ void m2a_plugin_preload_shader_cache_async(id<MTLDevice> dev) {
+             uint32_t warmCount = 0u;
+             uint64_t warmBytes = 0ULL;
+             static const struct { uint64_t bytes; uint32_t flags; uint32_t count; } warmSpec[] = {
+-                {  16ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 32u },
+-                {  32ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 24u },
+-                {  64ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 16u },
+-                { 128ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 16u },
+-                { 512ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 12u },
+-                {   1ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 8u },
+-                {   2ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 6u },
+-                {   4ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 16u },
+-                {   6ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 8u },
+-                {   8ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 4u },
+-                {  12ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 4u },
+-                {  16ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 3u },
+-                {  24ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 14u },
++                {  16ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 24u },
++                {  32ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 16u },
++                {  64ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 12u },
++                { 128ULL * 1024ULL, M2A_BO_GPU_READ_WRITE | M2A_BO_CPU_CACHED, 12u },
++                { 512ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 8u },
++                {   1ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 6u },
++                {   2ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 4u },
++                {   4ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 8u },
++                {   6ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 4u },
++                {   8ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 2u },
++                {  12ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 2u },
++                {  16ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 2u },
++                {  24ULL * 1024ULL * 1024ULL, M2A_BO_GPU_READ_WRITE, 4u },
+             };
+             struct timespec wt0, wt1;
+             clock_gettime(CLOCK_MONOTONIC, &wt0);
+@@ -3795,6 +3874,7 @@ - (BOOL)ensureCompiledWithError:(NSError **)error {
+                                                gpu_id, chip_id, M2A_SHADER_CACHE_ABI_VER,
+                                                &st->hw_limits, &bin) == M2A_OK && bin) {
+                         atomic_fetch_add_explicit(&st->compile_hits, 1u, memory_order_relaxed);
++                        atomic_fetch_add_explicit(&st->pack_hits, 1u, memory_order_relaxed);
+                     }
+                 }
+                 if (!bin && st->shader_cache_dir[0] != '\0') {
+@@ -3805,6 +3885,7 @@ - (BOOL)ensureCompiledWithError:(NSError **)error {
+                         st->shader_cache_dir[0] = '\0';
+                     } else if (cst_lkp == M2A_OK && bin) {
+                         atomic_fetch_add_explicit(&st->compile_hits, 1u, memory_order_relaxed);
++                        atomic_fetch_add_explicit(&st->disk_hits, 1u, memory_order_relaxed);
+                     }
+                 }
+                 if (!bin && st->shader_cache_dir[0] != '\0') {

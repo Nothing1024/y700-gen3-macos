@@ -1,0 +1,35 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -19,6 +19,21 @@
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+ extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+ extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
++#if defined(TB321FU_CPU_ROOT_CLEAN)
++#if TB321FU_CPU_ROOT_CLEAN != 1 || !defined(TB321FU_NOTIFY_TIMING) || TB321FU_NOTIFY_TIMING != 1 || \
++    !defined(TB321FU_NOTIFY_SNAPSHOT) || TB321FU_NOTIFY_SNAPSHOT != 1 || defined(TB321FU_CAPTURE_WARM)
++#error TB321FU_CPU_ROOT_CLEAN requires the ordinary saved CPU survey
++#endif
++extern "C" {
++extern uint64_t cpu_ttep;
++void CleanPoC_DcacheRegion (vm_offset_t, size_t);
++static __attribute__((noinline, used)) void tb321fu_cpu_root_clean_once (void)
++{
++  static_assert (sizeof (cpu_ttep) == 8, "Unexpected translation table address size");
++  CleanPoC_DcacheRegion (reinterpret_cast<vm_offset_t> (&cpu_ttep), sizeof (cpu_ttep));
++}
++}
++#endif
+ extern "C" kern_return_t processor_start (processor_t);
+ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
+ extern "C" void thread_deallocate (thread_t);
+@@ -666,6 +681,10 @@
+   armcpu_registered = 1;
+   if (!bootInitialized) { initCPU (true); }
+   registerService ();
++#if defined(TB321FU_CPU_ROOT_CLEAN)
++  // The primary publishes this one boot-time field before releasing queued secondary CPUs.
++  if (gSmpWanted && cpuCount == 8 && !skipGic && !gSleepEnabled) { tb321fu_cpu_root_clean_once (); }
++#endif
+   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+   drainPending ();
+   return true;

@@ -1,0 +1,534 @@
+diff -ruN a/include/QcomIrisBuffers.h b/include/QcomIrisBuffers.h
+--- a/include/QcomIrisBuffers.h	2026-11-22 03:47:39.876746133 +0900
++++ b/include/QcomIrisBuffers.h	2026-12-11 10:48:51.607461963 +0900
+@@ -14,7 +14,7 @@
+     QcomIrisBufDpb, QcomIrisBufPersist, QcomIrisBufScratch1, QcomIrisBufScratch2, QcomIrisBufVpss, QcomIrisBufPartial,
+     QcomIrisBufTypeMax,
+ };
+-enum qcom_iris_codec {QcomIrisCodecH264 = 0, QcomIrisCodecHevc, QcomIrisCodecVp9};
++enum qcom_iris_codec {QcomIrisCodecH264 = 0, QcomIrisCodecHevc, QcomIrisCodecVp9, QcomIrisCodecAv1};
+ /* What the calculator reads of a session. Decoder: src is the coded size (the bitstream resolution), dst the NV12 output format
+  * (width aligned to 128, height to 32). Encoder: src the NV12 input format (the same alignment), dst the coded size. */
+ struct qcom_iris_buffer_query {
+diff -ruN a/include/QcomIrisSession.h b/include/QcomIrisSession.h
+--- a/include/QcomIrisSession.h	2026-11-22 03:47:39.876901267 +0900
++++ b/include/QcomIrisSession.h	2026-12-11 10:48:51.615461865 +0900
+@@ -103,7 +103,7 @@
+ };
+ struct qcom_iris_subscription {
+     uint32_t bitstream_resolution, crop_offsets[2], bit_depth, coded_frames, fw_min_count, pic_order_cnt, color_info, profile, level,
+-        tier;
++        tier, film_grain, super_block;
+ };
+ enum {QcomIrisInternalMax = 64};
+ struct qcom_iris_internal {
+diff -ruN a/kernel/IrisMedia.cpp b/kernel/IrisMedia.cpp
+--- a/kernel/IrisMedia.cpp	2026-12-11 10:48:22.125932518 +0900
++++ b/kernel/IrisMedia.cpp	2026-12-11 10:49:48.290767184 +0900
+@@ -35,7 +35,7 @@
+     CidEncFrameRate = 0x00990f01,
+     EncCmdStart = 0, EncCmdStop = 1, DecCmdStart = 0, DecCmdStop = 1,
+     EvtError = 0, EvtDqbuf = 1, EvtEvent = 2,
+-    FourccH264 = 0x34363248, FourccHevc = 0x43564548, FourccVp9 = 0x30395056, FourccNv12 = 0x3231564e, FourccP010 = 0x30313050,
++    FourccH264 = 0x34363248, FourccHevc = 0x43564548, FourccVp9 = 0x30395056, FourccAv1 = 0x31305641, FourccNv12 = 0x3231564e, FourccP010 = 0x30313050,
+     FrmsizeStepwise = 3,
+ };
+ /* Linux errno values, as the ioctls return them. */
+@@ -346,6 +346,7 @@
+     if (f->pixelformat == FourccH264) m->codec = QcomIrisCodecH264;
+     else if (f->pixelformat == FourccHevc) m->codec = QcomIrisCodecHevc;
+     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
++    else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
+     else return Einval;
+     if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+     m->codecSet = true;
+@@ -388,7 +389,8 @@
+     if (type == TypeOutputMplane) {
+         if (!m->codecSet) return Einval;
+         f->width = m->width; f->height = m->height;
+-        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : m->codec == QcomIrisCodecHevc ? FourccHevc : FourccVp9;
++        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : m->codec == QcomIrisCodecHevc ? FourccHevc
++                       : m->codec == QcomIrisCodecVp9 ? FourccVp9 : FourccAv1;
+         f->planes[0].sizeimage = m->inSize;
+         return 0;
+     }
+@@ -572,7 +574,7 @@
+ }
+ int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel_format, type, stepwise (6), reserved */
+     if (sizes[0]) return Einval;
+-    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9) return Einval;
++    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9 && sizes[1] != FourccAv1) return Einval;
+     sizes[2] = FrmsizeStepwise;
+     sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 1;
+     sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 1;
+diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
+--- a/kernel/VtHost.cpp	2026-12-11 10:48:22.126157557 +0900
++++ b/kernel/VtHost.cpp	2026-12-11 10:49:48.310766939 +0900
+@@ -703,6 +703,28 @@
+         }
+         return true;
+     }
++    if (d.codec == cc("av01")) {
++        s->nalLength = 0;
++        if (find(d.extensions, d.extensionsSize, cc("av1C"), ext) && ext.size >= 4) {
++            s->tenBit = ((ext.body[2] >> 6) & 1u) != 0;
++            if (ext.size > 4) {
++                const uint32_t cfgSize = ext.size - 4;
++                if (cfgSize > OutputBytes) return false;
++                if (cfgSize > s->parameterSetsCapacity) {
++                    uint32_t capacity = s->parameterSetsCapacity ? s->parameterSetsCapacity : 512;
++                    while (capacity < cfgSize) capacity = capacity > OutputBytes / 2 ? OutputBytes : capacity * 2;
++                    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
++                    if (!bytes) return false;
++                    if (s->parameterSets) IOFree(s->parameterSets, s->parameterSetsCapacity);
++                    s->parameterSets = bytes;
++                    s->parameterSetsCapacity = capacity;
++                }
++                memcpy(s->parameterSets, ext.body + 4, cfgSize);
++                s->parameterSetsSize = cfgSize;
++            }
++        }
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -1644,6 +1666,45 @@
+ 
+ bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
+ bool vp9Session(const Session *s) { return s->codec == cc("vp09"); }
++bool av1Session(const Session *s) { return s->codec == cc("av01"); }
++
++// Scan AV1 low-overhead bitstream OBUs (obu_has_size_field=1) to detect Sequence Header, Temporal Delimiter, and keyframe.
++void av1ScanObus(const uint8_t *p, const uint8_t *end, bool &hasSeqHdr, bool &hasTd, bool &isKey) {
++    hasSeqHdr = false;
++    hasTd = false;
++    isKey = false;
++    while (p < end) {
++        const uint8_t hdr = *p++;
++        if (hdr & 0x80u) break;
++        const uint8_t obuType = (hdr >> 3) & 0x0fu;
++        const bool hasExt = (hdr & 0x04u) != 0;
++        const bool hasSize = (hdr & 0x02u) != 0;
++        if (hasExt) {
++            if (p >= end) break;
++            ++p;
++        }
++        uint64_t obuSize = uint64_t(end - p);
++        if (hasSize) {
++            obuSize = 0;
++            bool ok = false;
++            for (unsigned shift = 0; shift < 56 && p < end; shift += 7) {
++                const uint8_t b = *p++;
++                obuSize |= uint64_t(b & 0x7fu) << shift;
++                if (!(b & 0x80u)) { ok = true; break; }
++            }
++            if (!ok || obuSize > uint64_t(end - p)) break;
++        }
++        if (obuType == 1u) {
++            hasSeqHdr = true;
++        } else if (obuType == 2u) {
++            hasTd = true;
++        } else if ((obuType == 3u || obuType == 6u) && obuSize >= 1) {
++            const uint8_t b0 = p[0];
++            if ((b0 & 0x80u) == 0 && ((b0 >> 5) & 3u) == 0) isKey = true;
++        }
++        p += obuSize;
++    }
++}
+ 
+ // The avcC or hvcC of the session's parameter sets.
+ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) {
+@@ -2454,22 +2515,34 @@
+     return offered != 0;
+ }
+ 
++bool av1Offered() {
++    static int offered = -1;
++    if (offered < 0) {
++        int value = 1;
++        PE_parse_boot_argn("vt-av1", &value, sizeof value);
++        offered = value != 0;
++    }
++    return offered != 0;
++}
++
+ void decoderList(Client *c, const Header &h) {
+     Plist *p = new Plist();
+     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
+     if (p && buffer) {
+-        // H.264, HEVC, and VP9: what the iris media decoder takes (ENUM_FMT) and VideoToolbox can describe for it.
+-        static const char *const codecs[3][3] = {
++        // H.264, HEVC, VP9, and AV1: what the iris media decoder takes (ENUM_FMT) and VideoToolbox can describe for it.
++        static const char *const codecs[4][3] = {
+             {"avc1", "com.unixnu.videodecoder.iris.avc", "UniXNU Video Decoder - AVC (iris)"},
+             {"hvc1", "com.unixnu.videodecoder.iris.hevc", "UniXNU Video Decoder - HEVC (iris)"},
+             {"vp09", "com.unixnu.videodecoder.iris.vp9", "UniXNU Video Decoder - VP9 (iris)"},
++            {"av01", "com.unixnu.videodecoder.iris.av1", "UniXNU Video Decoder - AV1 (iris)"},
+         };
+-        int entries[3];
++        int entries[4];
+         int count = 0;
+         if (decoderDevice() != ~0u) {
+-            for (int i = 0; i < 3; ++i) {
++            for (int i = 0; i < 4; ++i) {
+                 if (i == 1 && !hevcOffered()) continue;
+                 if (i == 2 && !vp9Offered()) continue;
++                if (i == 3 && !av1Offered()) continue;
+                 const int type = p->string(codecs[i][0]);
+                 const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
+                                      p->string("VTRating"), p->string("CMClassImplementationID")};
+@@ -2606,6 +2679,17 @@
+         }
+         return true;
+     }
++    if (d.codec == cc("av01")) {
++        if (find(d.extensions, d.extensionsSize, cc("av1C"), record) && record.size >= 4) {
++            const uint8_t profile = (record.body[1] >> 5) & 7u;
++            const bool twelveBit = ((record.body[2] >> 5) & 1u) != 0;
++            const bool monochrome = ((record.body[2] >> 4) & 1u) != 0;
++            const uint8_t subX = (record.body[2] >> 3) & 1u;
++            const uint8_t subY = (record.body[2] >> 2) & 1u;
++            return profile == 0 && !twelveBit && !monochrome && subX == 1 && subY == 1;
++        }
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -2631,13 +2715,20 @@
+ void replayInputs(Session *s) {
+     for (unsigned i = 0; i < s->replayCount; ++i) {
+         const Session::Saved &saved = s->replay[i];
+-        const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+-        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
++        const bool av1 = av1Session(s);
++        bool hasSeqHdr = false, hasTd = false, isKey = false;
++        if (av1) av1ScanObus(saved.bytes, saved.bytes + saved.size, hasSeqHdr, hasTd, isKey);
++        const uint32_t td = (av1 && !hasTd) ? 2u : 0u;
++        const uint32_t prefix = (!s->parametersSent && (!av1 || !hasSeqHdr)) ? s->parameterSetsSize : 0u;
++        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(td + prefix + saved.size));
+         if (!bytes) return;
+-        memcpy(bytes, s->parameterSets, prefix);
+-        memcpy(bytes + prefix, saved.bytes, saved.size);
++        uint32_t at = 0;
++        if (td) { bytes[at++] = 0x12; bytes[at++] = 0x00; }
++        if (prefix) { memcpy(bytes + at, s->parameterSets, prefix); at += prefix; }
++        memcpy(bytes + at, saved.bytes, saved.size);
++        at += saved.size;
+         s->parametersSent = true;
+-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
++        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, at, at, saved.ptsUs, saved.tid};
+     }
+ }
+ 
+@@ -2732,9 +2823,10 @@
+     Param fds;
+     ImageDescription d;
+     if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
+-    if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1") && d.codec != cc("vp09")) return -12906;
++    if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1") && d.codec != cc("vp09") && d.codec != cc("av01")) return -12906;
+     if ((d.codec == cc("hvc1") || d.codec == cc("hev1")) && !hevcOffered()) return -12906;
+     if (d.codec == cc("vp09") && !vp9Offered()) return -12906;
++    if (d.codec == cc("av01") && !av1Offered()) return -12906;
+     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
+     if (!parameterSets(s, d)) {
+         trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
+@@ -2760,7 +2852,8 @@
+     auto refuse = [s](int error) { closeDevice(s); return error; };
+     registerSession(s);
+     s->fast = true;
+-    const uint32_t v4l2Fourcc = d.codec == cc("avc1") ? cc("462H") : d.codec == cc("vp09") ? cc("09PV") : cc("CVEH");
++    const uint32_t v4l2Fourcc = d.codec == cc("avc1") ? cc("462H") : d.codec == cc("vp09") ? cc("09PV")
++                              : d.codec == cc("av01") ? cc("10VA") : cc("CVEH");
+     if (!decodableSize(s, v4l2Fourcc)) { teardown(s); return -12910; }
+     uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
+     r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
+@@ -2838,6 +2931,11 @@
+         const uint8_t frameType = (b >> (2 - shift)) & 1u;
+         return frameType == 0;
+     }
++    if (av1Session(s)) {
++        bool hasSeqHdr = false, hasTd = false, isKey = false;
++        av1ScanObus(p, end, hasSeqHdr, hasTd, isKey);
++        return isKey;
++    }
+     while (uint32_t(end - p) > s->nalLength) {
+         uint32_t length = 0;
+         for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
+@@ -2929,36 +3027,57 @@
+         s->resync = false;
+     }
+     if (!s->outputStreaming) return -12902;
+-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
++    const uint32_t capacity = sdat.size + (s->nalLength > 0 && s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
+     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
+     if (!bytes) return -12904;
+     uint32_t at = 0;
+     const uint8_t start[4] = {0, 0, 0, 1};
+-    if (!s->parametersSent) {
+-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
+-        at = s->parameterSetsSize;
+-        s->parametersSent = true;
+-    }
+-    const uint32_t prefix = at;
++    uint32_t prefix = 0;
+     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
+     uint8_t tid = 0;
+-    if (vp9Session(s)) {
+-        if (sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
+-        memcpy(bytes, sdat.body, sdat.size);
+-        at = sdat.size;
++    if (av1Session(s)) {
++        bool hasSeqHdr = false, hasTd = false, isKey = false;
++        av1ScanObus(p, end, hasSeqHdr, hasTd, isKey);
++        if (!hasTd) {
++            bytes[at++] = 0x12;   // OBU_TEMPORAL_DELIMITER (type=2, has_size_field=1)
++            bytes[at++] = 0x00;   // obu_size=0
++        }
++        if (!s->parametersSent) {
++            if (!hasSeqHdr && s->parameterSetsSize && at + s->parameterSetsSize <= capacity) {
++                memcpy(bytes + at, s->parameterSets, s->parameterSetsSize);
++                at += s->parameterSetsSize;
++            }
++            s->parametersSent = true;
++        }
++        prefix = at;
++        if (at + sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
++        memcpy(bytes + at, sdat.body, sdat.size);
++        at += sdat.size;
+     } else {
+-        bool vcl = !hevcSession(s);
+-        while (uint32_t(end - p) > s->nalLength) {
+-            uint32_t length = 0;
+-            for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
+-            p += s->nalLength;
+-            if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
+-            if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
+-            memcpy(bytes + at, start, 4);
+-            memcpy(bytes + at + 4, p, length);
+-            at += 4 + length;
+-            p += length;
++        if (!s->parametersSent) {
++            memcpy(bytes, s->parameterSets, s->parameterSetsSize);
++            at = s->parameterSetsSize;
++            s->parametersSent = true;
++        }
++        prefix = at;
++        if (vp9Session(s)) {
++            if (at + sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
++            memcpy(bytes + at, sdat.body, sdat.size);
++            at += sdat.size;
++        } else {
++            bool vcl = !hevcSession(s);
++            while (uint32_t(end - p) > s->nalLength) {
++                uint32_t length = 0;
++                for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
++                p += s->nalLength;
++                if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
++                if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
++                memcpy(bytes + at, start, 4);
++                memcpy(bytes + at + 4, p, length);
++                at += 4 + length;
++                p += length;
++            }
+         }
+     }
+     IOLockLock(s->lock);
+diff -ruN a/src/IrisBuffers.c b/src/IrisBuffers.c
+--- a/src/IrisBuffers.c	2026-12-11 10:48:22.124495368 +0900
++++ b/src/IrisBuffers.c	2026-12-11 10:48:51.623461767 +0900
+@@ -165,7 +165,7 @@
+ };
+ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
+ {
+-    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9};
++    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9, V4L2_PIX_FMT_AV1};
+     __builtin_memset(v, 0, sizeof *v);
+     v->caps.max_mbpf = q->max_mbpf;
+     v->caps.max_frame_width = 8192;   /* platform_inst_cap_sm8550 */
+diff -ruN a/src/IrisSession.c b/src/IrisSession.c
+--- a/src/IrisSession.c	2026-12-11 10:48:22.126741190 +0900
++++ b/src/IrisSession.c	2026-12-11 10:48:51.636461607 +0900
+@@ -41,7 +41,7 @@
+     {QcomIrisCapLevelVp9, 0, 11, 11, HFI_PROP_LEVEL, OUT | MENU, SetU32Enum},
+     {QcomIrisCapLevelAv1, 0, 17, 17, HFI_PROP_LEVEL, OUT | MENU, SetU32Enum},
+     {QcomIrisCapTier, 0, 1, 1, HFI_PROP_TIER, OUT | MENU, SetU32Enum},
+-    {QcomIrisCapTierAv1, 0, 1, 0, HFI_PROP_TIER, IN, SetU32},
++    {QcomIrisCapTierAv1, 0, 1, 1, HFI_PROP_TIER, IN, SetU32Enum},
+     {QcomIrisCapDrap, 0, 1, 0, HFI_PROP_AV1_DRAP_CONFIG, IN, SetU32},
+     {QcomIrisCapFilmGrain, 0, 1, 0, HFI_PROP_AV1_FILM_GRAIN_PRESENT, QcomIrisCapVolatile, SetNone},
+     {QcomIrisCapSuperBlock, 0, 1, 0, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, 0, SetNone},
+@@ -347,6 +347,9 @@
+     for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
+         /* The output order is the firmware's own unless the client asked: nothing is sent for a session that did not. */
+         if (id == QcomIrisCapOutputOrder && !client_set(s, QcomIrisCapOutputOrder)) continue;
++        if (s->codec != QcomIrisCodecAv1 &&
++            (id == QcomIrisCapTierAv1 || id == QcomIrisCapDrap || id == QcomIrisCapEnhLayerCount))
++            continue;
+         if (s->caps[id].valid && s->caps[id].setter) (void)apply_setter(s, (enum qcom_iris_cap)id);
+     }
+ }
+@@ -536,11 +539,18 @@
+ 
+ /* sm8550_dec_ip_int_buf_tbl: the partial data buffer belongs to AV1 alone, and the firmware says so of any other codec's. */
+ static const uint32_t dec_input_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine};
++static const uint32_t dec_input_internal_av1[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufLine, QcomIrisBufPartial};
+ static const uint32_t dec_output_internal[] = {QcomIrisBufDpb};
+ static const uint32_t enc_input_internal[] = {QcomIrisBufVpss};
+ static const uint32_t enc_output_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine, QcomIrisBufScratch2};
+ #define COUNT(a) (sizeof (a) / sizeof (a)[0])
+ 
++static void dec_in_internal(const struct qcom_iris_session *s, const uint32_t **list, unsigned *n)
++{
++    if (s->codec == QcomIrisCodecAv1) {*list = dec_input_internal_av1; *n = COUNT(dec_input_internal_av1);}
++    else {*list = dec_input_internal; *n = COUNT(dec_input_internal);}
++}
++
+ static int create_and_queue(struct qcom_iris_session *s, const uint32_t *types, unsigned n)
+ {
+     destroy_unqueued(s, types, n);
+@@ -618,14 +628,19 @@
+         switch (s->codec) {
+         case QcomIrisCodecHevc: id = profile ? QcomIrisCapProfileHevc : QcomIrisCapLevelHevc; break;
+         case QcomIrisCodecVp9: id = profile ? QcomIrisCapProfileVp9 : QcomIrisCapLevelVp9; break;
++        case QcomIrisCodecAv1: id = profile ? QcomIrisCapProfileAv1 : QcomIrisCapLevelAv1; break;
+         default: id = profile ? QcomIrisCapProfileH264 : QcomIrisCapLevelH264; break;
+         }
+         if (profile) s->src_subcr.profile = cap_value(s, id); else s->src_subcr.level = cap_value(s, id);
+         /* iris_hfi_gen2_set_profile / _set_level: the port of the OUTPUT (input) queue */
+         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, cap_value(s, id));
+     }
+-    case HFI_PROP_TIER: s->src_subcr.tier = cap_value(s, QcomIrisCapTier);
++    case HFI_PROP_TIER: s->src_subcr.tier = cap_value(s, s->codec == QcomIrisCodecAv1 ? QcomIrisCapTierAv1 : QcomIrisCapTier);
+         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.tier);
++    case HFI_PROP_AV1_FILM_GRAIN_PRESENT: s->src_subcr.film_grain = cap_value(s, QcomIrisCapFilmGrain);
++        return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain);
++    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);
++        return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM, s->src_subcr.super_block);
+     case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
+     case HFI_PROP_COLOR_FORMAT:   /* iris_hfi_gen2_set_colorformat: NV12, or P010 for a 10-bit stream (linear, as NV12) */
+         return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,
+@@ -650,6 +665,9 @@
+     HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL, HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO};
+ static const uint32_t dec_in_vp9[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+     HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL};
++static const uint32_t dec_in_av1[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
++    HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_PROP_PROFILE,
++    HFI_PROP_LEVEL, HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO};
+ static const uint32_t dec_out[] = {HFI_PROP_OPB_ENABLE, HFI_PROP_COLOR_FORMAT, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PROP_UBWC_STRIDE_SCANLINE};
+ static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LINEAR_STRIDE_SCANLINE,
+     HFI_PROP_SIGNAL_COLOR_INFO};
+@@ -664,6 +682,7 @@
+     switch (s->codec) {
+     case QcomIrisCodecHevc: *list = dec_in_hevc; *n = COUNT(dec_in_hevc); break;
+     case QcomIrisCodecVp9: *list = dec_in_vp9; *n = COUNT(dec_in_vp9); break;
++    case QcomIrisCodecAv1: *list = dec_in_av1; *n = COUNT(dec_in_av1); break;
+     default: *list = dec_in_default; *n = COUNT(dec_in_default); break;
+     }
+ }
+@@ -716,6 +735,8 @@
+         case HFI_PROP_PROFILE: v[0] = p->profile; break;
+         case HFI_PROP_LEVEL: v[0] = p->level; break;
+         case HFI_PROP_TIER: v[0] = p->tier; break;
++        case HFI_PROP_AV1_FILM_GRAIN_PRESENT: v[0] = p->film_grain; break;
++        case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: v[0] = p->super_block; break;
+         default: continue;
+         }
+         r = property(s, list[i], raw, size == 8 ? HFI_PAYLOAD_64_PACKED : HFI_PAYLOAD_U32, v, size);
+@@ -780,6 +801,7 @@
+     switch (s->codec) {
+     case QcomIrisCodecHevc: codec = s->encoder ? HFI_CODEC_ENCODE_HEVC : HFI_CODEC_DECODE_HEVC; break;
+     case QcomIrisCodecVp9: codec = HFI_CODEC_DECODE_VP9; break;
++    case QcomIrisCodecAv1: codec = HFI_CODEC_DECODE_AV1; break;
+     default: codec = s->encoder ? HFI_CODEC_ENCODE_AVC : HFI_CODEC_DECODE_AVC; break;
+     }
+     r = property_u32(s, HFI_PROP_CODEC, HFI_PORT_NONE, HFI_PAYLOAD_U32_ENUM, codec);
+@@ -821,9 +843,12 @@
+ int qcom_iris_decoder_start_input(struct qcom_iris_session *s)
+ {
+     if (s->encoder || s->state != QcomIrisInit) return -EINVAL_;
++    const uint32_t *in_bufs;
++    unsigned in_n;
++    dec_in_internal(s, &in_bufs, &in_n);
+     int r = set_properties(s, true);
+     if (!r) r = persist(s, QcomIrisBufPersist);
+-    if (!r) r = create_and_queue(s, dec_input_internal, COUNT(dec_input_internal));
++    if (!r) r = create_and_queue(s, in_bufs, in_n);
+     if (!r) r = session_start(s, true);
+     if (r) return r;
+     uint32_t set = 0;
+@@ -857,9 +882,12 @@
+     else if (drain_active) clear = QcomIrisSubDrain | QcomIrisSubDrainLast;
+     if (first_ipsc || drc_active) {
+         /* iris_alloc_and_queue_input_int_bufs at the stream's size, then stage and pipe */
+-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = release_internal(s, dec_input_internal[t]); if (r) return r;}
+-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = create_internal(s, dec_input_internal[t]); if (r) return r;}
+-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = queue_internal(s, dec_input_internal[t]); if (r) return r;}
++        const uint32_t *in_bufs;
++        unsigned in_n;
++        dec_in_internal(s, &in_bufs, &in_n);
++        for (unsigned t = 0; t < in_n; ++t) {r = release_internal(s, in_bufs[t]); if (r) return r;}
++        for (unsigned t = 0; t < in_n; ++t) {r = create_internal(s, in_bufs[t]); if (r) return r;}
++        for (unsigned t = 0; t < in_n; ++t) {r = queue_internal(s, in_bufs[t]); if (r) return r;}
+         (void)apply_setter(s, QcomIrisCapStage);
+         (void)apply_setter(s, QcomIrisCapPipe);
+     }
+@@ -1023,7 +1051,7 @@
+ {
+     const uint32_t keyframe = HFI_GEN2_PICTURE_IDR | HFI_GEN2_PICTURE_I | HFI_GEN2_PICTURE_CRA | HFI_GEN2_PICTURE_BLA;
+     f->picture_type = s->frame_info.picture_type;
+-    f->error = (s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) || s->frame_info.data_corrupt || s->frame_info.overflow;
++    f->error = s->frame_info.data_corrupt || s->frame_info.overflow;
+     f->keyframe = !(s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) && (s->frame_info.picture_type & keyframe);
+     f->last = (hfi_flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0;
+ }
+@@ -1064,7 +1092,9 @@
+                 change_sub_state(s, 0, QcomIrisSubDrcLast | QcomIrisSubOutputPause);
+         }
+         frame_flags(s, b->flags, &f);
+-        if (!f.data_size && s->state == QcomIrisStreaming && !(b->flags & HFI_BUF_FW_FLAG_LAST)) f.error = true;
++        if (!f.data_size && s->state == QcomIrisStreaming && !(b->flags & HFI_BUF_FW_FLAG_LAST) &&
++            !(s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) && !s->frame_info.no_output &&
++            s->codec != QcomIrisCodecAv1) f.error = true;
+         if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
+         return;
+     }
+@@ -1091,6 +1121,13 @@
+     switch (s->codec) {
+     case QcomIrisCodecHevc: s->caps[QcomIrisCapProfileHevc].value = p->profile; s->caps[QcomIrisCapLevelHevc].value = p->level; break;
+     case QcomIrisCodecVp9: s->caps[QcomIrisCapProfileVp9].value = p->profile; s->caps[QcomIrisCapLevelVp9].value = p->level; break;
++    case QcomIrisCodecAv1:
++        s->caps[QcomIrisCapProfileAv1].value = p->profile;
++        s->caps[QcomIrisCapLevelAv1].value = p->level;
++        s->caps[QcomIrisCapTierAv1].value = p->tier;
++        s->caps[QcomIrisCapFilmGrain].value = p->film_grain;
++        s->caps[QcomIrisCapSuperBlock].value = p->super_block;
++        break;
+     default: s->caps[QcomIrisCapProfileH264].value = p->profile; s->caps[QcomIrisCapLevelH264].value = p->level; break;
+     }
+     s->caps[QcomIrisCapPoc].value = p->pic_order_cnt;
+@@ -1124,6 +1161,13 @@
+     switch (s->codec) {
+     case QcomIrisCodecHevc: p->profile = cap_value(s, QcomIrisCapProfileHevc); p->level = cap_value(s, QcomIrisCapLevelHevc); break;
+     case QcomIrisCodecVp9: p->profile = cap_value(s, QcomIrisCapProfileVp9); p->level = cap_value(s, QcomIrisCapLevelVp9); break;
++    case QcomIrisCodecAv1:
++        p->profile = cap_value(s, QcomIrisCapProfileAv1);
++        p->level = cap_value(s, QcomIrisCapLevelAv1);
++        p->tier = cap_value(s, QcomIrisCapTierAv1);
++        p->film_grain = cap_value(s, QcomIrisCapFilmGrain);
++        p->super_block = cap_value(s, QcomIrisCapSuperBlock);
++        break;
+     default: p->profile = cap_value(s, QcomIrisCapProfileH264); p->level = cap_value(s, QcomIrisCapLevelH264); break;
+     }
+     p->pic_order_cnt = cap_value(s, QcomIrisCapPoc);
+@@ -1148,6 +1192,8 @@
+     case HFI_PROP_PROFILE: c->profile = v; break;
+     case HFI_PROP_LEVEL: c->level = v; break;
+     case HFI_PROP_TIER: c->tier = v; break;
++    case HFI_PROP_AV1_FILM_GRAIN_PRESENT: c->film_grain = v; break;
++    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: c->super_block = v; break;
+     case HFI_PROP_PICTURE_TYPE: s->frame_info.picture_type = v; break;
+     case HFI_PROP_NO_OUTPUT: s->frame_info.no_output = true; break;
+     default: break;

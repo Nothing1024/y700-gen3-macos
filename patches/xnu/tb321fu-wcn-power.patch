@@ -1,0 +1,184 @@
+--- a/Nt01DisplayCmdDb.cpp
++++ b/Nt01DisplayCmdDb.cpp
+@@ -76,9 +76,9 @@
+                 unsigned camVal = 0;
+                 const bool needCam = PE_parse_boot_argn("cam", &camVal, sizeof(camVal)) && camVal > 0;
+                 unsigned wcnMode=0,wcnSeconds=0;
+-                const bool needWifi = PE_parse_boot_argn("tb-wcn", &wcnMode, sizeof(wcnMode)) && wcnMode==2 &&
++                const bool needWifi = PE_parse_boot_argn("tb-wcn", &wcnMode, sizeof(wcnMode)) && wcnMode==3 &&
+                     PE_parse_boot_argn("tb321fu-capture-sec",&wcnSeconds,sizeof(wcnSeconds)) &&
+-                    wcnSeconds>=70 && wcnSeconds<=120;
++                    wcnSeconds>=90 && wcnSeconds<=120;
+                 if (needWifi || needCam) {
+                     auto *copy = static_cast<uint8_t *>(IOMallocData(DisplayCmdDb::aperture));
+                     if (copy) {
+--- a/Nt01WifiPower.inc
++++ b/Nt01WifiPower.inc
+@@ -1,10 +1,14 @@
+ #include "Nt01WifiRails.h"
++#include "Tb321fuWcnPower.h"
++extern "C" int tb321fu_wcn_hold(void);
+ extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+ 
+ namespace {
+ using namespace Nt01Vrm;
+-// TB321FU survey. Only a read message on one of the 21 resolved addresses.
++constexpr Reg wifiWait = static_cast<Reg>(0x20), wifiData = static_cast<Reg>(0x3c);
+ constexpr Reg wifiStatus = static_cast<Reg>(0x40);
++constexpr uint32_t wifiWriteId = 0x10108;
++
+ static bool isWcnRequest(uint32_t address) {
+     if(!__atomic_load_n(&wifiRailBasesReady,__ATOMIC_ACQUIRE))return false;
+     for(unsigned n=0;n<Nt01Wifi::railCount;++n)
+@@ -17,27 +21,72 @@
+     ColdBus bus{};
+     Nt01Vrm::State reader{};
+     Nt01Rpmh::Ticket ticket{};
+-    uint32_t address{}, response{}, raw{}, done{};
+-    bool ready() const override { return bus.base!=nullptr; }
++    uint32_t oldId{}, oldAddress{}, oldData{}, oldWait{};
++    uint32_t address{}, value{}, response{}, raw{}, done{};
++    bool writing{}, triggered{};
++    bool ready() const override { return bus.base != nullptr; }
+     unsigned activeMask() const override { return 1; }
+-    Nt01Rpmh::Issued issue(unsigned slot,const Nt01Rpmh::Command *cmd,size_t count) override {
++
++    bool restore() {
++        bool ok = set(bus, Control, 0);
++        ok = set(bus, CmdEnable, 0) && ok;
++        ok = set(bus, wifiWait, oldWait) && ok;
++        ok = set(bus, wifiData, oldData) && ok;
++        ok = set(bus, Address, oldAddress) && ok;
++        return set(bus, MsgId, oldId) && ok;
++    }
++
++    Nt01Rpmh::Issued issue(unsigned slot, const Nt01Rpmh::Command *cmd, size_t count) override {
+         using Nt01Rpmh::Issued;
+-        if(slot || count!=1 || !cmd || cmd->address!=address || cmd->value ||
+-           cmd->operation!=Nt01Rpmh::Operation::Read || !isWcnRequest(address))
++        if (slot || count != 1 || !cmd || cmd->address != address || cmd->value != value ||
++            !isWcnRequest(address) || (writing && !tb_wcn::allowed(address,value)) ||
++            (!writing && (value || cmd->operation != Nt01Rpmh::Operation::Read)) ||
++            writing != (cmd->operation == Nt01Rpmh::Operation::Write))
+             return Issued::DefinitelyNotTriggered;
+-        switch(issueRead(bus,reader,address)) {
+-            case Result::Triggered:return Issued::Yes;
+-            case Result::Quarantined:return Issued::Indeterminate;
+-            default:return Issued::DefinitelyNotTriggered;
+-        }
+-    }
++        if (!writing) {
++            switch (issueRead(bus, reader, address)) {
++            case Result::Triggered: return Issued::Yes;
++            case Result::Quarantined: return Issued::Indeterminate;
++            default: return Issued::DefinitelyNotTriggered;
++            }
++        }
++        if (bus.read(IrqEnable) != 1 || bus.read(IrqStatus) || bus.read(Status) != 1 ||
++            bus.read(CmdEnable) || bus.read(Control))
++            return Issued::DefinitelyNotTriggered;
++        oldId = bus.read(MsgId);
++        oldAddress = bus.read(Address);
++        oldData = bus.read(wifiData);
++        oldWait = bus.read(wifiWait);
++        if (!set(bus, MsgId, wifiWriteId) || !set(bus, Address, address) ||
++            !set(bus, wifiData, value) || !set(bus, wifiWait, oldWait | 1) ||
++            !set(bus, CmdEnable, 1) || !set(bus, Control, Amc))
++            return restore() ? Issued::DefinitelyNotTriggered : Issued::Indeterminate;
++        triggered = true;
++        bus.write(Control, Amc | Trigger);
++        return Issued::Yes;
++    }
++
+     bool retirePending(unsigned slot) override {
+-        if(slot)return false;
+-        raw=bus.read(wifiStatus);
+-        if(!retire(bus,reader))return false;
+-        response=reader.response;
+-        return true;
+-    }
++        if (slot)
++            return false;
++        raw = bus.read(wifiStatus);
++        if (!writing) {
++            if (!retire(bus, reader))
++                return false;
++            response = reader.response;
++            return true;
++        }
++        if (!triggered || !(bus.read(IrqStatus) & 1) || bus.read(Status) != 1 ||
++            bus.read(CmdEnable) != 1 || bus.read(MsgId) != wifiWriteId ||
++            bus.read(Address) != address || bus.read(wifiData) != value ||
++            bus.read(wifiWait) != (oldWait | 1))
++            return false;
++        if (!set(bus, Control, bus.read(Control) & ~Trigger) || !restore())
++            return false;
++        bus.write(IrqClear, 1);
++        return !(bus.read(IrqStatus) & 1);
++    }
++
+     void didComplete(const Nt01Rpmh::Completion &event) override {
+         if (event.client == Nt01Rpmh::Client::Wifi && event.ticket.slot == ticket.slot &&
+             event.ticket.serial == ticket.serial)
+@@ -114,7 +163,8 @@
+         return 2;
+     }
+ 
+-    auto transfer = [&](uint32_t addr, uint32_t &word) {
++    auto transfer = [&](uint32_t addr,bool write,uint32_t &word) {
++        if(!isWcnRequest(addr) || (write && !tb_wcn::allowed(addr,word)))return false;
+         IOLockLock(bridge.gate);
+         IOLockLock(lock);
+         auto status = Nt01Rpmh::Status::NotReady;
+@@ -122,9 +172,12 @@
+             __atomic_load_n(&bridge.mode, __ATOMIC_ACQUIRE) == Armed) {
+             wifi.reader = {};
+             wifi.address = addr;
++            wifi.writing=write;
++            wifi.value=write?word:0;
++            wifi.triggered=false;
+             wifi.raw = 0;
+             __atomic_store_n(&wifi.done, 0, __ATOMIC_RELEASE);
+-            Nt01Rpmh::Command cmd{addr, 0, Nt01Rpmh::Operation::Read};
++            Nt01Rpmh::Command cmd{addr,wifi.value,write?Nt01Rpmh::Operation::Write:Nt01Rpmh::Operation::Read};
+             status = transactions.submit(&wifi, Nt01Rpmh::Client::Wifi, &cmd, 1, wifi.ticket);
+         }
+         IOLockUnlock(lock);
+@@ -137,7 +190,7 @@
+             timeout(wifi.ticket);
+             return false;
+         }
+-        word = wifi.response;
++        if(!write)word=wifi.response;
+         return (wifi.raw & 0x10100) == 0x10100;
+     };
+ 
+@@ -147,7 +200,7 @@
+     for (unsigned rail = 0; rail < railCount && readable; ++rail) {
+         for (unsigned reg = 0; reg < registerCount && readable; ++reg) {
+             uint32_t response = 0;
+-            readable = transfer(bases[rail] + 4 * reg, response);
++            readable = transfer(bases[rail] + 4 * reg,false,response);
+             snapshot[rail][reg] = votePayload(response);
+         }
+         IOLog("[TB321FU-WCN-RAIL] %s addr=%05x mv=%x en=%x mode=%x ok=%u\n",
+@@ -156,6 +209,19 @@
+     }
+ 
+     int result=readable?0:3;
++    tb_wcn::Test sequence{};
++    unsigned mode=0,seconds=0;
++    if(!result) {
++        auto hold=[](){return tb321fu_wcn_hold();};
++        if(PE_parse_boot_argn("tb-wcn",&mode,sizeof mode) && mode==3 &&
++           PE_parse_boot_argn("tb321fu-capture-sec",&seconds,sizeof seconds) &&
++           seconds>=90 && seconds<=120)
++            result=sequence.run(bases,snapshot,transfer,hold);
++        else result=23;
++    }
++    IOLog("[TB321FU-WCN-POWER] code=%d set=%u restored=%u reads=%u rollback=%u bad=%u probe=%d\n",
++          result,sequence.applied,sequence.restored,sequence.reads,sequence.rollback,
++          sequence.bad,sequence.callback);
+     bool released=false;
+     IOLockLock(bridge.gate);
+     IOLockLock(lock);

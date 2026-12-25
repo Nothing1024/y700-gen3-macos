@@ -4,7 +4,7 @@ schema_version = 2
 name = "tb321fu"
 soc = "SM8650"
 soc_source = "sm8650"
-os_profile = "ipados-17.7.11-21H461"
+os_profile = "macos-27.3-26C5035r"
 description = "Lenovo Legion Y700 Gen 3 (2025 / TB321FU / kirby), SM8650P (PineappleP v2), Adreno 750v2 (0x43051401), 16GB RAM, 512GB UFS 4.0"
 kit = "tb321fu"
 
@@ -21,27 +21,25 @@ lba_bytes = 4096
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "ShengUfs", "VirtioMmioBlock", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "QcomGeniSpi", "VerifiedRoot", "XnuPrelink", "DarwinBoot"]
 
 [kernel]
-defconfig = "tb321fu_defconfig"
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+defconfig = "tb321fu_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/soc-series.txt", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
-  "component:SoftwareAES",
-  "build-software-aes-bindings.py",
-  "build-tb321fu-shengufs.py",
+  "build-tb321fu-source-storage.py",
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "build-tb321fu-adreno750.py",
-  "build-tb321fu-stage3b.py",
-  "build-mockfs-fixture.py",
+  "build-tb321fu-macos27.py",
   "build-libpthread-kernel.py",
 ]
 
 [kernel.embedded_components]
-ShengUfs = "build-tb321fu-shengufs.py"
+ShengUfs = "build-tb321fu-source-storage.py"
+SoftwareAES = "build-tb321fu-macos27.py"
 
 [device_tree]
 source = "device:dts/tb321fu.dts"
@@ -182,10 +180,10 @@ config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "
 # 用本地的 soc-series.txt 逐条列出同两个 SoC 补丁，绕开该上游文件，不修改 refs。
 patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/soc-series.txt", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 # macOS 27.3 arm64e: source-storage ShengUfs (hard-locked sda17), 26C5035r display/HID/USB/AES/board archive,
-# and the TB321FU SM8650 Adreno 750v2 archive. SoftwareAES is embedded in build-tb321fu-stage3b.py
+# and the TB321FU SM8650 Adreno 750v2 archive. SoftwareAES is embedded in build-tb321fu-macos27.py
 # with -DNATIVE_AES_DARWIN26=1 and the IOAESAccelerator registration probe.
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-tb321fu-shengufs.py", "component:RamBlock", "component:AppleKeyStoreState", "build-tb321fu-adreno750.py", "build-tb321fu-stage3b.py", "build-libpthread-kernel.py"]
-embedded_components = { ShengUfs = "build-tb321fu-shengufs.py", SoftwareAES = "build-tb321fu-stage3b.py" }
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-tb321fu-source-storage.py", "component:RamBlock", "component:AppleKeyStoreState", "build-tb321fu-adreno750.py", "build-tb321fu-macos27.py", "build-libpthread-kernel.py"]
+embedded_components = { ShengUfs = "build-tb321fu-source-storage.py", SoftwareAES = "build-tb321fu-macos27.py" }
 
 [os_overrides."macos-27.3-26C5035r".kernel.prelink]
 roots = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleCredentialManager", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.filesystems.hfs.kext", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.security.quarantine", "com.apple.AppleSystemPolicy", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOTimeSyncFamily", "com.apple.plugin.IOgPTPPlugin", "com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore", "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore", "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IONetworkingFamily", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.driver.AppleUSBDeviceNCM", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.iokit.IOBluetoothFamily", "com.apple.driver.IOBluetoothHIDDriver", "com.apple.iokit.IO80211Family", "com.apple.iokit.EndpointSecurity", "com.apple.driver.AppleHIDKeyboard", "com.apple.driver.AppleHIDALSService", "com.apple.driver.AppleTopCaseHIDEventDriver", "com.apple.driver.AppleInputDeviceSupport", "com.apple.iokit.IOGraphicsFamily", "com.apple.driver.driverkit.serial", "com.apple.UVCService", "com.apple.driver.AppleFDEKeyStore", "com.apple.filesystems.lifs", "com.apple.driver.FairPlayIOKit", "com.apple.IOTextEncryptionFamily", "com.apple.driver.AppleUSBAudio", "com.apple.driver.AppleHIDMouse", "com.apple.driver.AppleUSBHIDMouse", "com.apple.driver.AppleUSBMergeNub", "com.apple.driver.usb.networking", "com.apple.driver.usb.cdc", "com.apple.driver.usb.cdc.ecm", "com.apple.driver.usb.cdc.ncm", "com.apple.driver.usb.cdc.acm", "com.apple.driver.usb.serial", "com.apple.iokit.IOUserEthernet", "com.apple.macos.driver.AppleUSBEthernetHost", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC", "!com.apple.driver.AppleSEPManager", "!com.apple.driver.IOSlaveProcessor"]

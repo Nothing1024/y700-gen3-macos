@@ -1,0 +1,23 @@
+#
+# Lenovo Legion Y700 Gen 3 (2025 / TB321FU / kirby / SM8650P)
+# Verified on live hardware TB321FU (Stage 1A probe):
+#   ABL kernel load PA : 0xA8000000
+#   ABL incoming FDT PA: 0xB7408000 (size ~0xFA000)
+#   Display Reserved FB: 0xD5100000 (size 0x2B00000, 1600x2560 BGRA32)
+#   UEFI FD window     : 0xA7000000..0xA7400000 -> FD at 0xA7100000 (3 MiB)
+#   UEFI Stack         : 0xA760D000 (256 KiB)
+#
+[boot_shim]
+requires_kernel_header = true
+
+[uefi_fd]
+base = 0xA7100000
+size = 0x300000
+
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = false
+
+[boot_image]
+header_version = 4
+pagesize = 4096

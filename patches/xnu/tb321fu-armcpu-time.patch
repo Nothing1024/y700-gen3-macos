@@ -1,0 +1,44 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -13,6 +13,7 @@
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+ extern "C" void tb321fu_core_timebase (unsigned, unsigned);
++extern "C" void tb321fu_cpu_mark (unsigned, unsigned);
+ extern "C" void tb321fu_processor_result (unsigned, int);
+ extern "C" void rtclock_intr (unsigned int);
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+@@ -742,6 +743,7 @@
+   // Kernels that leave the start to the driver block here until the new core reaches the scheduler; a core that never arrives only
+   // stalls this helper thread. Kernels that start a core when it registers return at once.
+   const kern_return_t rc = processor_start (self->machProcessor);
++  tb321fu_cpu_mark (self->logicalId, 4);
+   tb321fu_processor_result (self->logicalId, rc);
+   // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
+   static uint32_t started = 0;
+@@ -769,6 +771,7 @@
+ void ArmCpu::initCPU (bool boot)
+ {
+   if (boot && logicalId < 8) {
++    tb321fu_cpu_mark (logicalId, 2);
+     uint64_t control;
+     __asm__ volatile ("mrs %0, CNTKCTL_EL1" : "=r" (control));
+     tb321fu_core_timebase (logicalId, static_cast<unsigned> (control));
+@@ -791,6 +794,7 @@
+     enableCPUTimeBase (true);
+     setCPUState (kIOCPUStateRunning);
+     armcpu_smp_step[logicalId] = 7;
++    if (boot) { tb321fu_cpu_mark (logicalId, 3); }
+     // Secondary CPUs may reach this point together. Count each first boot once.
+     if (boot) { __atomic_fetch_add (&armcpu_smp_running, 1U, __ATOMIC_RELAXED); }
+     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
+@@ -1303,7 +1307,9 @@
+   cleanToMemory (ResetHandlerData, 0x1000);
+   cleanToMemory (const_boot_args, 0x1000);
+   armcpu_smp_step[logicalId] = 4;
++  tb321fu_cpu_mark (logicalId, 0);
+   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
++  tb321fu_cpu_mark (logicalId, 1);
+   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+ }

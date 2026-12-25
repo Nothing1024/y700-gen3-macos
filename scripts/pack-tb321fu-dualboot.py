@@ -47,7 +47,16 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def find_tool(name: str, extra: list[str] | None = None) -> str:
-    candidates = [f"/opt/homebrew/opt/llvm/bin/{name}", f"/opt/homebrew/bin/{name}"]
+    candidates = [
+        f"/opt/homebrew/opt/llvm/bin/{name}",
+        f"/opt/homebrew/opt/lld/bin/{name}",
+        f"/opt/homebrew/opt/openssl@3/bin/{name}",
+        f"/opt/homebrew/bin/{name}",
+        f"/usr/local/opt/llvm/bin/{name}",
+        f"/usr/local/opt/lld/bin/{name}",
+        f"/usr/local/opt/openssl@3/bin/{name}",
+        f"/usr/local/bin/{name}",
+    ]
     if extra:
         candidates = extra + candidates
     for c in candidates:
@@ -55,7 +64,7 @@ def find_tool(name: str, extra: list[str] | None = None) -> str:
             return c
     found = shutil.which(name)
     if not found:
-        raise SystemExit(f"Required tool not found: {name}")
+        raise SystemExit(f"Required tool not found: {name} (install via Homebrew: brew install llvm lld lz4 openssl@3)")
     return found
 
 

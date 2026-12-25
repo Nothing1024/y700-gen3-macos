@@ -1494,6 +1494,9 @@ namespace Nt01Hwsched {''', 1)
         if os.environ.get("TB321FU_USB","0")!='0' or os.environ.get("TB321FU_LPASS","0")!='0':
             raise SystemExit('Isolate WCN test')
         board=Path(os.environ['UNIXNU_DEVICE'])
+        for legacy_helper in ('scripts/prepare-tb321fu-radio.py', 'scripts/check-tb321fu-pcie.py'):
+            if not (board / legacy_helper).is_file():
+                raise SystemExit(f'TB321FU_WCN={radio} is a legacy iPadOS 17 Stage 5 survey mode ({legacy_helper} omitted in macOS 27.3 release repo)')
         subprocess.run([sys.executable,str(board/'scripts/prepare-tb321fu-radio.py')],check=True)
         subprocess.run([sys.executable,str(board/'scripts/check-tb321fu-pcie.py')],check=True)
         shutil.copy2(board/'package/Tb321fuWcnPower.h',integration)
@@ -2112,7 +2115,10 @@ extern "C" void tb321fu_vm_event(unsigned, uint64_t, uint64_t, unsigned, unsigne
                     source=source.replace(anchor,body+anchor if before else anchor+body)
                 if hashlib.sha256(source.encode()).hexdigest()!='d5983b2775eb5a56df0ac8e01385d94e7ec676c88c2c48cdc9f6fc56897fa40f':
                     raise SystemExit('Unexpected poster client source')
-                helper=(ROOT/'kits/tb321fu/TbPosterClient.inc').read_text()
+                poster_inc = ROOT / 'kits/tb321fu/TbPosterClient.inc'
+                if not poster_inc.is_file():
+                    poster_inc = DEVICE_DIR / 'package/TbPosterClient.inc'
+                helper = poster_inc.read_text()
                 insert('bool AGXDeviceUserClient::mount(bool kernel)\n',helper)
                 def record(anchor,line,before=True):
                     insert(anchor,'#if defined(TB321FU_POSTER_STATS) && TB321FU_POSTER_STATS == 1\n'+line+'\n#endif\n',before)
@@ -2262,6 +2268,8 @@ extern "C" void tb321fu_vm_event(unsigned, uint64_t, uint64_t, unsigned, unsigne
                  'ORIENTATION_SEQUENCE_TEST','DISPLAY_CANDIDATE','WCN','BT','USB'))):
             raise SystemExit('service timings require the passive 180s orientation observer')
         script=Path(os.environ['UNIXNU_DEVICE'])/'scripts/prepare-tb321fu-round9-service-times.py'
+        if not script.is_file():
+            raise SystemExit('TB321FU_APP_TIMES=1 is a legacy iPadOS 17 Round 9 survey mode (omitted in macOS 27.3 release repo)')
         with tempfile.TemporaryDirectory(dir=WORK,prefix='app-times-') as tmp:
             options=glue_flags+['-I',str(glue_src.parent),'-DTB321FU_APP_TIMES=1','-DTB321FU_GPU_COMPILER_TIMES=1']
             timed=runpy.run_path(str(script))['prepare'](glue_src.parent,Path(tmp)/'observer')

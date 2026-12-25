@@ -17,14 +17,29 @@ DEVICE = HERE.parents[1]
 UNIXNU = DEVICE.parent
 ATH12K_REF = UNIXNU / "refs/Ath12kWifi"
 ATH12K = DEVICE / ".cache/Ath12kWifi-work"
+STAGED_WCN = UNIXNU / "vendor_blobs/staged/wcn7850"
 RADIO = DEVICE / ".cache/radio-184"
 
-FIRMWARE_MAP = {
-    "amss.bin": RADIO / "amss20.bin",
-    "m3.bin": RADIO / "phy_ucode20.elf",
-    "board.bin": RADIO / "bdwlan_prc_kirby.elf",
-    "regdb.bin": RADIO / "regdb.bin",
+FIRMWARE_SOURCES = {
+    "amss.bin": ("amss20.bin",),
+    "m3.bin": ("phy_ucode20.elf",),
+    "board.bin": ("bdwlan_prc_kirby.elf",),
+    "regdb.bin": ("regdb.bin",),
 }
+
+
+def resolve_wifi_blob(dst_name: str) -> Path:
+    for fname in FIRMWARE_SOURCES[dst_name]:
+        for base_dir in (STAGED_WCN, RADIO):
+            cand = base_dir / fname
+            if cand.is_file():
+                return cand
+    expected = STAGED_WCN / FIRMWARE_SOURCES[dst_name][0]
+    raise SystemExit(
+        f"Missing Kirby WCN7850 firmware blob for {dst_name}: {expected}\n"
+        f"Run `python3 scripts/extract-tb321fu-blobs.py --serial <DEVICE_SERIAL>` "
+        f"(or `--stock-image-dir <9008_Tool/image>`) first."
+    )
 
 
 def sha(p: Path) -> str:
@@ -47,9 +62,8 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     fw_hashes = {}
-    for dst_name, src_path in FIRMWARE_MAP.items():
-        if not src_path.is_file():
-            raise SystemExit(f"Missing Kirby WCN7850 firmware blob: {src_path}")
+    for dst_name in FIRMWARE_SOURCES:
+        src_path = resolve_wifi_blob(dst_name)
         dst = fw_dir / dst_name
         shutil.copyfile(src_path, dst)
         fw_hashes[dst_name] = {"bytes": dst.stat().st_size, "sha256": sha(dst)}

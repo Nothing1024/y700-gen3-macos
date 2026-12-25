@@ -33,8 +33,8 @@
 
 | 材料 | 是否必需 | 实际用途与来源 |
 |---|---|---|
-| **1. 本机 18 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）+ 14 份 Kirby 传感器 JSON** | **必需（`0→1` 本地构建期）** | 用于驱动 Adreno 750v2 / WCN7850 Wi-Fi & BT / NT36523N 触控 / AW882xx / Iris33 与自动亮度/IMU。<br>**来源二选一**：① 直接从自己已 Root 的平板原厂 Android 中只读拉取（`/vendor/firmware`、`/vendor/firmware_mnt/image`、`/vendor/bt_firmware/image`、`/vendor/etc/sensors/config`）；② 从对应版本官方固件包解包提取。 |
-| **2. 同版本官方 9008 线刷救砖包**（如 `TB321FU_ZUX_1.5.10.184_Tool`，含匹配该版本的 `prog_firehose_ddr.elf` + 完整官方分区镜像） | **改分区表 / 缩容前强烈建议必留底线；日常纯 `boot` 不需要** | 正常刷入流程不会直接拿它来刷机，但在**划分 `sda17` / F2FS 缩容改 GPT** 前务必提前备好作为终极救砖兜底（9008 救砖时严禁擦除身份分区）；也可作为离线提取上述 18 个固件的来源。 |
+| **1. 本机 24 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）+ 14 份 Kirby 传感器 JSON** | **必需（`0→1` 本地构建期）** | 用于驱动 Adreno 750v2 / WCN7850 Wi-Fi & BT / NT36523N 触控 / ADSP & AW882xx 音频 / Iris33 与自动亮度/IMU。<br>**一键提取（二选一）**：① 用 [`scripts/extract-tb321fu-blobs.py --serial <SERIAL>`](../scripts/extract-tb321fu-blobs.py) 从已 Root 平板只读拉取并自动合并 PIL 分段 `adsp.mbn` / `adsp_dtb.mbn`；② 从对应版本官方 9008 固件包提取。 |
+| **2. 同版本官方 9008 线刷救砖包**（如 `TB321FU_ZUX_1.5.10.184_Tool`，含匹配该版本的 `prog_firehose_ddr.elf` + 完整官方分区镜像） | **改分区表 / 缩容前强烈建议必留底线；日常纯 `boot` 不需要** | 正常刷入流程不会直接拿它来刷机，但在**划分 `sda17` / F2FS 缩容改 GPT** 前务必提前备好作为终极救砖兜底（9008 救砖时严禁擦除身份分区）；也可配合 `--stock-image-dir` 离线提取 Wi-Fi / BT / ADSP 固件。 |
 | **3. 9008 物理工程线（黑+绿短接）** | **绝大多数情况不需要** | Y700 三代通常彻底关机按住 **音量上键 + 插主 USB-C 口** 即可进 9008 端口；仅极端进不去 9008 / 卡 CrashDump 时才需要。 |
 | **4. Apple 官方 macOS 27.3 (`26C5035r`) IPSW** | **必需（`0→1` 建盘一次）** | 用于生成 `17.6 GiB userdata-root.img` 系统卷与 APFS Data 种子（纯 `fastboot boot` 和双系统都只需建一次盘）。 |
 
@@ -51,10 +51,13 @@
 ### 2. 宿主机环境（推荐 Apple Silicon Mac）
 
 ```bash
-# 安装基础工具（macOS Homebrew）
-brew install android-platform-tools dtc llvm python@3.12
+# 安装基础工具（macOS Homebrew；bison/ninja 用于 Mesa IR3 编译，mtools 用于 EFI FAT 打包，lld/lz4 用于双系统裸机桩打包）
+brew install android-platform-tools bison dtc lld llvm lz4 mtools ninja openssl@3 python@3.12
 
-# 确认工具与 Python 版本（建议 Python >= 3.10）
+# NativeMetal V2 Rust FFI 桥接需安装 nightly Rust（支持 -Z build-std 与 arm64e-apple-darwin）
+rustup toolchain install nightly && rustup component add rust-src --toolchain nightly
+
+# 确认工具与 Python 版本（建议 Python >= 3.11）
 python3 scripts/check-tb321fu-prereqs.py
 ```
 
@@ -127,7 +130,34 @@ macOS 27.3 运行在独立分区 `LUN0 /dev/block/sda17`（分区名 `unixnu`）
 > **动分区表 / 缩容 F2FS 前必读三条真机血泪红线（详见 [LESSONS_LEARNED.md](LESSONS_LEARNED.md)）**：
 > 1. **先备份全部 Android 个人数据**：恢复 GPT 无法撤销已执行的 F2FS 块搬迁。
 > 2. **缩容前务必先清理 `/data/apex/decompressed/*.decompressed.apex`**：真机 kmsg 根因诊断证实，Linux 6.1 在 `dm-default-key` 加密 F2FS 上执行在线 `F2FS_IOC_RESIZE_FS` 时，可能损坏处于 loop 挂载状态的已解压 APEX 缓存块，触发 `dm-verity` 硬重启循环并进入原厂 Recovery RescueParty 清盘。缩容前删除该一次性缓存（开机会自动从 `/system/apex/*.capex` 无损重建）可有效规避。
-> 3. **严禁在 `f2fs-shrink` 与 GPT 写入之间重启进入 Android**：Android `fs_mgr` 的 `resize` 标志会在开机瞬间将 F2FS 撑回旧分区大小。正确原子顺序必须是：清理 APEX 解压缓存 → F2FS 缩容至严格小于新 `sda16` 上限（留 ≥ 2 MiB 余量）→ **立刻 `adb -s <SERIAL> reboot bootloader`** → 原子写入主备 GPT 并回读校验 → 重启进原厂 Android 验收完整开机零报错，确认正常后再动 `sda17`。
+> 3. **严禁在 `f2fs-shrink` 与 GPT 写入之间重启进入 Android**：Android `fs_mgr` 的 `resize` 标志会在开机瞬间将 F2FS 撑回旧分区大小。正确原子顺序必须是：清理 APEX 解压缓存 → F2FS 缩容至严格小于新 `sda16` 上限（留 ≥ 16 MiB 余量）→ **立刻 `adb -s <SERIAL> reboot bootloader`** → 原子写入主备 GPT 并回读校验 → 重启进原厂 Android 验收完整开机零报错，确认正常后再动 `sda17`。
+
+可使用本仓库内置的只读分区规划工具与**纯内存（零刷盘）离线 GPT 原子切换镜像构建器**完成安全切分（无需 Docker、无需 `magiskpolicy`，自动拦截 `/data` 已挂载状态并强制主备 GPT 双向字节回读校验 + 安全清零 `misc` 前 2048 B）：
+
+```bash
+# 1. 离线计算 32 GiB（或 --gib 150）的精确 LBA 边界、f2fs-shrink 安全目标字节数与带 CRC32 校验的主备新 GPT
+python3 scripts/plan-tb321fu-sda17-gpt.py \
+  --gib 32 \
+  --primary-in "$BACKUP_DIR/sda-gpt-primary.bin" \
+  --backup-in "$BACKUP_DIR/sda-gpt-backup.bin" \
+  --out-dir "$BACKUP_DIR/sda17-32g-plan"
+
+# 2. 基于第 2 步备份的原厂 boot<SLOT>.img 与 recovery<SLOT>.img 生成纯内存离线 GPT 自检/写入/回滚镜像
+python3 scripts/pack-tb321fu-gpt-ramrec.py \
+  --plan-dir "$BACKUP_DIR/sda17-32g-plan" \
+  --boot-img "$BACKUP_DIR/boot${SLOT}.img" \
+  --recovery-img "$BACKUP_DIR/recovery${SLOT}.img"
+
+# 3. 先在 Bootloader Fastboot 下纯内存跑一次零写入自检（验证未挂载 /data 且当前线上 GPT 与备份 100% 一致）
+adb -s "$SERIAL" reboot bootloader
+fastboot -s "$SERIAL" boot "$BACKUP_DIR/sda17-32g-plan/ramrec_out/ramrec_check.img"
+
+# 4. 回到原厂 Android：编译/推送 ../refs/UniXNU/scripts/dual_sys/f2fs-shrink.c，
+#    先清理已解压 APEX 缓存，再按 sda17-gpt-plan.json 中的 safe_f2fs_shrink_bytes 缩容后**立刻**进 Bootloader（严禁中途重启进 Android！）
+#    随后用 ramrec_apply_bl.img 纯内存原子写入备/主 GPT（若失败随时可 fastboot -s "$SERIAL" boot .../ramrec_rollback_clear.img 回滚）：
+fastboot -s "$SERIAL" boot "$BACKUP_DIR/sda17-32g-plan/ramrec_out/ramrec_apply_bl.img"
+fastboot -s "$SERIAL" reboot
+```
 
 分区落盘并确认原厂 Android 正常重启开机后，核验 `sda17` 边界进入驱动白名单：
 
@@ -144,62 +174,87 @@ python3 scripts/check-tb321fu-prereqs.py --serial "$SERIAL"
 
 ```text
 workspace/
-├── y700-gen3-macos/              # 本仓库
-├── mu-silicium/                  # UEFI 固件树（含 tb321fuPkg 与 Mu_Basecore）
+├── y700-gen3-macos/              # 本仓库（含 firmware/mu-silicium/ 下的 tb321fuPkg 与 upstream-pins.toml）
+├── mu-silicium/                  # UEFI 固件树（uefi-sheng @ e0dcc11，由 build-tb321fu-uefi.py 自动覆盖 tb321fuPkg）
 ├── vendor_blobs/
 │   ├── staged/                   # 按 proprietary-files.txt 提取并核对 SHA-256 的专有固件
 │   └── vendor_extracted/etc/sensors/config/  # （可选）原厂 14 份 Kirby 传感器 JSON，用于原生 ALS/IMU
 ├── clt-ios-toolchain/            # iPhoneOS.sdk（若未装完整 Xcode）
-└── refs/                         # UniXNU、UniXNU-sm8650-common、ShengUfs、Ath12kWifi、QcaBluetooth、QcomIris 等
+└── refs/                         # 由 sync-tb321fu-deps.py 按 upstream-pins.toml 精确检出：
+                                  # UniXNU (7b12379)、UniXNU-sm8650-common (0ecf7ae)、UniXNU-qvanise (c872724)、
+                                  # UniXNU-sheng (639d6a0)、UniXNU-caihong (d6e55af)、NativeMetal (7b8620c)、
+                                  # ShengUfs (8f7ea0f)、Ath12kWifi (61c3fac)、QcaBluetooth (a474093)
 ```
 
+0. **一键拉取并校验全部上游开源依赖的精确锁定 commit**（参见 [`upstream-pins.toml`](../upstream-pins.toml)，避免上游分支漂移导致 XNU 补丁冲突，同时自动把 `firmware/mu-silicium/` 下的 `tb321fuPkg` 覆盖进 `../mu-silicium`）：
+   ```bash
+   python3 scripts/sync-tb321fu-deps.py --sync
+   python3 scripts/sync-tb321fu-deps.py --check
+   ```
 1. 复制本地路径配置：
    ```bash
    cp local.toml.example local.toml
    ```
-2. **提取本机 18 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）至 `../vendor_blobs/staged/`**（两种方式二选一）：
-   - **方式 A（无需下完整 9008 大包，直接从已 Root 平板原厂 Android 只读拉取）**：
-     - `/vendor/firmware/`：`aw882xx_acf.bin`、`novatek_ts_csot_fw.bin`、`novatek_ts_boe_fw.bin`、`vpu33_4v.mbn`；
-     - `/vendor/firmware_mnt/image/` 与 `/vendor/bt_firmware/image/`：`a750_aqe.fw`、`a750_gmu.bin`、`a750_sqe.fw`、`a750_zap.mbn`、`amss.bin`、`amss20.bin`、`Data20.msc`、`hmtbtfw20.tlv`、`hmtbtfw20.ver`、`hmtnv20.b0202`、`hmtnv20.b104`；
-     - 拉取后按 [`proprietary-files.txt`](../proprietary-files.txt) 逐项核对 SHA-256。
-   - **方式 B（离线解包官方固件）**：从你提前备好的 `TB321FU_ZUX_1.5.10.184` 官方 9008 线刷包（`vendor` / `NON-HLOS.bin` / `BTFM.bin`）提取同等文件并核对 SHA-256。
-3. **（推荐，启用原生 ALS 自动亮度与 6 轴 IMU）提取 14 份 Kirby 传感器 JSON**：
-   - 从已 Root 平板的 `/vendor/etc/sensors/config/`（或官方固件 `vendor` 镜像）将 [`scripts/stage-tb321fu-sensor-reg.py`](../scripts/stage-tb321fu-sensor-reg.py) 中 `CURATED_JSONS` 列出的 14 份 JSON 放到 `../vendor_blobs/vendor_extracted/etc/sensors/config/`（构建脚本会自动暂存到被 `.gitignore` 忽略的 `.cache/tb321fu-sensor-reg/`；若未放置也会自动生成空回退表，不影响基础编译）。
-4. 生成本地 Adreno 750v2 固件头文件：
+2. **一键提取本机 24 个专有固件（[`proprietary-files.txt`](../proprietary-files.txt)）与 14 份 Kirby 传感器 JSON 至 `../vendor_blobs/`**：
+   - **方式 A（推荐，直接从已 Root 平板原厂 Android 只读提取 + 自动合并 PIL 分段 `adsp.mbn` / `adsp_dtb.mbn` + 自动拉取 14 份传感器 JSON + 全量 SHA-256 核对）**：
+     ```bash
+     python3 scripts/extract-tb321fu-blobs.py --serial "$SERIAL"
+     ```
+   - **方式 B（离线从官方 9008 线刷包提取 `NON-HLOS.bin` / `BTFM.bin` 中的 Wi-Fi、蓝牙与 ADSP 固件，再补齐 `vendor` 中的 4 个固件后校验）**：
+     ```bash
+     python3 scripts/extract-tb321fu-blobs.py --stock-image-dir /path/to/TB321FU_ZUX_1.5.10.184_Tool/image
+     python3 scripts/extract-tb321fu-blobs.py --verify-only
+     ```
+   - *说明：若暂未提取 `/vendor/etc/sensors/config/` 下的 14 份 Kirby 传感器 JSON，[`scripts/stage-tb321fu-sensor-reg.py`](../scripts/stage-tb321fu-sensor-reg.py) 会自动生成空回退表，不影响基础编译。*
+3. 生成本地 Adreno 750v2 固件头文件：
    ```bash
    python3 scripts/stage-tb321fu-adreno-fw.py
    ```
 
 ---
 
-## 六、第 5 步：构建内核、NativeMetal V2、用户态工具与启动镜像
+## 六、第 5 步：构建 UEFI、内核、VerifiedRoot 系统卷、NativeMetal V2 与启动镜像
 
 ```bash
-# 1. 配置并构建 macOS 27.3 (26C5035r) arm64e 4K 内核与 17.6 GiB userdata-root.img
+# 0. 构建 TB321FU UEFI 固件 (SILICIUM_UEFI.fd, 3 MiB) 与 TianoCompress
+env -u SDKROOT python3 scripts/build-tb321fu-uefi.py
+
+# 1. 配置并构建 macOS 27.3 (26C5035r) arm64e 4K 内核
+#    （build-tb321fu-macos27.py 会自动调用 prepare-tb321fu-kernel-deps.py 暂存 QcomIris / QcaBluetooth / Ath12kWifi）
 cd ../refs/UniXNU
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 # 如仅安装了 Command Line Tools，取消下行注释：
 # export UNIXNU_IOS_SDKROOT="$(cd ../.. && pwd)/clt-ios-toolchain/iPhoneOS.sdk"
 ./unixnu defconfig tb321fu_macos_defconfig -D ../../y700-gen3-macos --os macos-27
 env -u SDKROOT ./unixnu build kernel --os macos-27
-env -u SDKROOT ./unixnu build userdata --os macos-27
 
-# 2. 构建 NativeAdrenoMetal.bundle、UX/系统套件（含锁屏液态玻璃键盘）与 Wi-Fi 运行时
-#    （如有预编译着色器缓存可追加 --seed-pack .cache/nm-macos27/a750-air-cache.nmpack；首次构建无需该参数）
+# 2. 从 Apple 26C5035r 原始 DMG 生成并做 RSA-3072 验签三张 .vroot 块哈希表（OS / SystemOS / App），
+#    随后带 --object {OS,SystemOS,App}.vroot=... 构建精确 17,603,493,888 字节（4,197 × 4 MiB）的 userdata-root.img
 cd ../../y700-gen3-macos
+env -u SDKROOT python3 scripts/make-tb321fu-macos27-vroots.py --build-userdata
+# （等价于先生成 .cache/vroot-26C5035r/{OS,SystemOS,App}.vroot，再在 ../refs/UniXNU 下执行：
+#   env -u SDKROOT ./unixnu build userdata --os macos-27 \
+#     --object OS.vroot=../../y700-gen3-macos/.cache/vroot-26C5035r/OS.vroot \
+#     --object SystemOS.vroot=../../y700-gen3-macos/.cache/vroot-26C5035r/SystemOS.vroot \
+#     --object App.vroot=../../y700-gen3-macos/.cache/vroot-26C5035r/App.vroot ）
+
+# 3. 构建 NativeAdrenoMetal.bundle（首次运行会自动调用 build-tb321fu-mesa-compiler.py 编译 Mesa 85fda3b36405 静态库）、
+#    UX/系统套件（含锁屏液态玻璃键盘）、Gate-2 运行时组件（absentd / diagd / ShengAudio HAL）与 Wi-Fi 运行时
+#    （如有预编译着色器缓存可追加 --seed-pack .cache/nm-macos27/a750-air-cache.nmpack；首次构建无需该参数）
 env -u SDKROOT python3 scripts/build-tb321fu-native-metal.py
 env -u SDKROOT python3 scripts/build-tb321fu-ux-tools.py
+env -u SDKROOT python3 scripts/stage-tb321fu-gate2-runtime.py
 env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi-stage
 
-# 3. 跑全量宿主机单元测试（预期 30/30 OK）
+# 4. 跑全量宿主机单元测试
 env -u SDKROOT python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-# 4. 生成 APFS Data 种子（免 sudo；32 GiB sda17 用 --gib 13；150 GiB 扩容用 --gib 130）
+# 5. 生成 APFS Data 种子（免 sudo；32 GiB sda17 用 --gib 13；150 GiB 扩容用 --gib 130）
 OS_DMG="../refs/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
 env -u SDKROOT python3 scripts/make-macos-data-seed-nosudo.py "$OS_DMG" .cache/data-macos27-13g.dbr --gib 13
 # （若已扩容至 150 GiB sda17，改为：--gib 130 输出 .cache/data-macos27-130g.dbr）
 
-# 5. 打包首次建盘镜像（*_initdata.img）与日常发行版镜像（*_live.img，无 diagd）
+# 6. 打包首次建盘镜像（*_initdata.img）与日常发行版镜像（*_live.img，无 diagd）
 env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py \
   --tag wave6_release \
   --autoreset 180 \

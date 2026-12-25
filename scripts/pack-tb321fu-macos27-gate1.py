@@ -64,12 +64,17 @@ def main():
     scratch.mkdir(parents=True, exist_ok=True)
     shim_o = scratch / 'shim.o'
     shim_bin = scratch / 'shim.bin'
-    clang = CLANG_BIN / 'clang'
-    objcopy = CLANG_BIN / 'llvm-objcopy'
-    if not clang.is_file():
-        clang = Path('/opt/homebrew/opt/llvm/bin/clang')
-    if not objcopy.is_file():
-        objcopy = Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy')
+    import shutil as _shutil
+    clang = next(
+        (Path(c) for c in (CLANG_BIN / 'clang', '/opt/homebrew/opt/llvm/bin/clang', '/usr/local/opt/llvm/bin/clang', _shutil.which('clang') or '') if str(c) and Path(c).is_file()),
+        None,
+    )
+    objcopy = next(
+        (Path(c) for c in (CLANG_BIN / 'llvm-objcopy', '/opt/homebrew/opt/llvm/bin/llvm-objcopy', '/usr/local/opt/llvm/bin/llvm-objcopy', _shutil.which('llvm-objcopy') or '') if str(c) and Path(c).is_file()),
+        None,
+    )
+    if not clang or not objcopy:
+        raise SystemExit('clang / llvm-objcopy not found (run: brew install llvm)')
     subprocess.run([
         str(clang), '--target=aarch64-none-elf', '-c',
         f'-DFD_BASE={FD_BASE}', f'-DFD_SIZE={FD_SIZE}', '-DREQUIRES_KERNEL_HEADER=1',

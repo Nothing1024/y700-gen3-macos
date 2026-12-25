@@ -56,7 +56,7 @@ EMBED_OFFSET = 0x301000  # PA 0xA8000000 + 0x301000 = 0xA8301000
 MAX_IMAGE_BYTES = 204480512
 
 sys.path.insert(0, str(CORE / "scripts"))
-sys.path.insert(0, str(UNIXNU / "probes/stage2_xnu"))
+sys.path.insert(0, str(HERE.parent))
 from unixnu import cli, payload, ramdisk  # noqa: E402
 from unixnu.config import Context  # noqa: E402
 from inject_gpu_adt import parse_adt, patch_adt_bytes  # noqa: E402
@@ -233,12 +233,34 @@ def build_owner_trust(apple_trust: Path, out_trust: Path, cdhashes: list[str]) -
 def build_bootshim(scratch: Path) -> bytes:
     shim_o = scratch / "shim.o"
     shim_bin = scratch / "shim.bin"
-    clang = CLANG_BIN / "clang"
-    objcopy = CLANG_BIN / "llvm-objcopy"
-    if not clang.is_file():
-        clang = Path("/opt/homebrew/opt/llvm/bin/clang")
-    if not objcopy.is_file():
-        objcopy = Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy")
+    clang = next(
+        (
+            Path(c)
+            for c in (
+                CLANG_BIN / "clang",
+                Path("/opt/homebrew/opt/llvm/bin/clang"),
+                Path("/usr/local/opt/llvm/bin/clang"),
+                shutil.which("clang") or "",
+            )
+            if str(c) and Path(c).is_file()
+        ),
+        None,
+    )
+    objcopy = next(
+        (
+            Path(c)
+            for c in (
+                CLANG_BIN / "llvm-objcopy",
+                Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy"),
+                Path("/usr/local/opt/llvm/bin/llvm-objcopy"),
+                shutil.which("llvm-objcopy") or "",
+            )
+            if str(c) and Path(c).is_file()
+        ),
+        None,
+    )
+    if not clang or not objcopy:
+        raise SystemExit("clang / llvm-objcopy not found (run: brew install llvm)")
     subprocess.run(
         [
             str(clang),
@@ -505,6 +527,16 @@ def main() -> None:
         if args.metal_backend == "nmv2"
         else M2A_BUNDLE / "Contents/MacOS/Metal2Adreno"
     )
+    stage_helper = HERE.with_name("stage-tb321fu-gate2-runtime.py")
+    if stage_helper.is_file() and (
+        not (ABSENT_BIN_DIR / "unixnu-absentd").is_file()
+        or not (DIAGD_STAGE / "bin/tb321fu-diagd").is_file()
+        or not (AUDIO_HAL_STAGE / "Contents/MacOS/ShengAudio").is_file()
+    ):
+        clean_env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+        clean_env["UNIXNU_DEVICE"] = str(DEVICE)
+        subprocess.run([sys.executable, str(stage_helper)], env=clean_env, check=True)
+
     required = [
         FD_PATH,
         KERNEL_PATH,

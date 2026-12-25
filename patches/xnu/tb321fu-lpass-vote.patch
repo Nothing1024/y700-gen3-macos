@@ -1,0 +1,99 @@
+--- a/AdspTransport.inc
++++ b/AdspTransport.inc
+@@ -57,18 +57,47 @@
+ // Startup and release have separate lifetime-stable callback contexts.
+ AdspProxyVote adspVotes[2];
+ }
++extern "C" bool native_adreno_fences(uint32_t *,uint32_t *);
++extern "C" {uint32_t tb321fu_proxy_status[10]={};}
+ int Nt01RpmhController::adspProxyVote(unsigned a,unsigned x,unsigned b,unsigned y) {
+-    if ((a>>16)!=3 || (b>>16)!=3 || a==b || ((a|b)&3) || x>=32 || y>=32 || ((!x)!=(!y))) return -22;
+-    if (!bridge.gate || !lock) return -11;
++    if (a!=0x30030 || b!=0x30040 || !((x==7 && y==4) || (!x && !y))) return -22;
+     auto &op=adspVotes[x?0:1];
++    auto *r=tb321fu_proxy_status+(x?0:5);
++    r[0]++;
++    if (!bridge.gate || !lock) {r[1]=1;return -11;}
++    uint32_t submitted=0,retired=0;
++    if (!native_adreno_fences(&submitted,&retired) || !retired) {r[1]=2;return -11;}
++    // The GPU keeps its DDR bandwidth request throughout HWSCHED. Only
++    // borrow the idle command slot, never lower that request, replace
++    // the GPU transport or attach a second handler to its interrupt.
+     IOLockLock(bridge.gate);
+     IOLockLock(lock);
++    auto *owner=__atomic_load_n(&scopeOwner,__ATOMIC_ACQUIRE);
++    auto &gpu=coldProbes[2];
++    unsigned parked=ScopeParked;
++    bool borrowed=false;
++    const auto busy=transactions.busyMask();
++    const auto route=__atomic_load_n(&bridge.mode,__ATOMIC_ACQUIRE);
++    r[2]=(owner==this) | (transport==&gpu)<<1 | uint32_t(route)<<8 | busy<<16;
++    if (!available || !opened || bridge.manager!=this || !bridge.attached || route!=Armed) r[1]=3;
++    else if (busy) r[1]=4;
++    else if (!gpu.hw.retired || !gpu.mapping || !gpu.bus.base || !gpu.record ||
++             __atomic_load_n(gpu.record+4,__ATOMIC_ACQUIRE)!=CxDone) r[1]=5;
++    else if (owner!=this || __atomic_load_n(&scopeFailedExit,__ATOMIC_ACQUIRE)) r[1]=6;
++    else if (!__atomic_compare_exchange_n(&scopeArbitration,&parked,ScopeBorrowed,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) r[1]=7;
++    else {
++        if (held && diag[1]==4 && opCount>0 && opCount<=14 &&
++            transport==&ops[opCount-1] && !ops[opCount-1].writing &&
++            ops[opCount-1].read.consumed &&
++            __atomic_load_n(&ops[opCount-1].done,__ATOMIC_ACQUIRE)==1) {
++            borrowed=true;r[1]=8;
++        } else {
++            r[1]=9;
++            __atomic_store_n(&scopeArbitration,ScopeParked,__ATOMIC_RELEASE);
++        }
++    }
+     int rc=-11;
+-    // The last cold GPU rail must already have retired. Never change the GPU's
+-    // selected backend. Transactions keeps the ADSP ticket's owner separately.
+-    if (available && opened && bridge.manager==this && bridge.attached &&
+-        __atomic_load_n(&bridge.mode,__ATOMIC_ACQUIRE)==Armed && transport==&coldProbes[2] &&
+-        __atomic_load_n(coldProbes[2].record+4,__ATOMIC_ACQUIRE)==CxDone && !transactions.busyMask()) {
++    if (borrowed) {
+         auto nub=getProvider();
+         auto mem=nub && nub->isOpen(this)?nub->getDeviceMemoryWithIndex(0):nullptr;
+         auto sub=mem?IOSubMemoryDescriptor::withSubRange(mem,0xd00,0x60,static_cast<IOOptionBits>(kIODirectionInOut)|kIOMemoryThreadSafe):nullptr;
+@@ -89,18 +118,33 @@
+     }
+     IOLockUnlock(lock);
+     IOLockUnlock(bridge.gate);
+-    if (rc) return rc;
+-    for (unsigned i=0;i<250;++i) {
+-        unsigned done=__atomic_load_n(&op.done,__ATOMIC_ACQUIRE);
+-        if (done) return done==1?0:-5;
+-        IOSleep(1);
++    if (!borrowed) return rc;
++    if (!rc) {
++        for (unsigned i=0;i<250 && !__atomic_load_n(&op.done,__ATOMIC_ACQUIRE);++i) IOSleep(1);
++        const unsigned done=__atomic_load_n(&op.done,__ATOMIC_ACQUIRE);
++        if (!done) {timeout(op.ticket);rc=-60;}
++        else rc=done==1?0:-5;
+     }
+-    timeout(op.ticket);
+-    return -60;
++    IOLockLock(bridge.gate);
++    IOLockLock(lock);
++    r[3]=op.status[0];r[4]=op.status[1];
++    if (transactions.busyMask() || __atomic_load_n(&bridge.mode,__ATOMIC_ACQUIRE)!=Armed ||
++        __atomic_load_n(&scopeOwner,__ATOMIC_ACQUIRE)!=this || !opCount || opCount>14 ||
++        transport!=&ops[opCount-1] || !held || (op.triggered && !__atomic_load_n(&op.done,__ATOMIC_ACQUIRE))) {
++        // A late or ambiguous completion must never make ACTIVE0 reusable.
++        r[1]=10;
++        if (!rc) rc=-16;
++    } else {
++        r[1]=rc?11:12;
++        __atomic_store_n(&scopeArbitration,ScopeParked,__ATOMIC_RELEASE);
++    }
++    IOLockUnlock(lock);
++    IOLockUnlock(bridge.gate);
++    return rc;
+ }
+ extern "C" int nt01_adsp_proxy_vote(unsigned a,unsigned x,unsigned b,unsigned y) {
+     auto mgr=copyCurrentService<Nt01RpmhController>("/arm-io/nt01-rsc-drv2");
+-    if (!mgr) return -11;
++    if (!mgr) {tb321fu_proxy_status[x?1:6]=13;return -11;}
+     int rc=mgr->adspProxyVote(a,x,b,y);
+     mgr->release();
+     return rc;
