@@ -235,7 +235,6 @@ def main(argv: list[str] | None = None) -> None:
                 pct = sent * 100.0 / img_bytes
                 print(f"  streamed {sent >> 20}/{img_bytes >> 20} MiB ({pct:.1f}%) @ {rate:.1f} MiB/s", flush=True)
                 last_log = now
-    proc.stdin.close()
     _out_b, err_b = proc.communicate(timeout=120)
     if proc.returncode != 0 or sent != img_bytes:
         raise SystemExit(f"Stream write failed: rc={proc.returncode} sent={sent} err={err_b.decode(errors='replace')}")
