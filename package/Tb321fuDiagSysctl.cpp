@@ -24,6 +24,8 @@ void tb321fu_warm_reset(void);
 
 // CPU DVFS, TSENS Thermal, mTPL, RPMh, Iris33, Wi-Fi, BT, ADSP, Audio, Battery
 void tb321fu_thermal_start(void);
+int tb321fu_tsens_json(char *out, size_t size);
+int tb321fu_pack_json(char *out, size_t size) __attribute__((weak_import));
 void tb321fu_cpufreq_start(void);
 unsigned tb321fu_cpufreq_report(char *out, size_t size);
 unsigned tb321fu_thermal_report(char *out, size_t size);
@@ -256,10 +258,18 @@ sysctl_tb321fu_telemetry SYSCTL_HANDLER_ARGS
 	if (len <= 0) {
 		return EINVAL;
 	}
-	const size_t out_len = (static_cast<size_t>(len) >= sizeof(buf))
-	    ? (sizeof(buf) - 1u)
-	    : static_cast<size_t>(len);
-	return SYSCTL_OUT(req, buf, out_len + 1u);
+	if (static_cast<size_t>(len) >= sizeof(buf)) return ENOMEM;
+	// Append complete optional objects only. Reserve the closing brace and NUL.
+	size_t used = static_cast<size_t>(len) - 1u;
+	int n = tb321fu_tsens_json(buf + used, sizeof(buf) - used);
+	if (n > 0 && static_cast<size_t>(n) + 2u <= sizeof(buf) - used) used += n;
+	if (&tb321fu_pack_json) {
+		n = tb321fu_pack_json(buf + used, sizeof(buf) - used);
+		if (n > 0 && static_cast<size_t>(n) + 2u <= sizeof(buf) - used) used += n;
+	}
+	buf[used++] = '}';
+	buf[used] = '\0';
+	return SYSCTL_OUT(req, buf, used + 1u);
 }
 
 static tb321fu_perf_reporter_t gExtraReporters[12];

@@ -15,6 +15,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
+#include <mach/mach_time.h>
 #include <string.h>
 extern "C" void proc_selfname(char *, int);
 extern "C" kmod_info_t g_kernel_kmod_info;
@@ -34,6 +35,7 @@ extern "C" void tb321fu_battery_static_init(void) __asm__("__GLOBAL__sub_I_Tb321
 extern "C" volatile int32_t tb321fu_battery_temp_mc = PAD_THERMAL_NONE;
 
 namespace {
+uint64_t lastRoundAbs, lastTempAbs; // GET round completion times under guard
 struct Stats {
     int stage,percent,published;
     unsigned up,down,rounds,sent,accepted,timeout,errors,ignored,lost,late;
@@ -69,6 +71,7 @@ void observe(Stats &s,const Tb321fuBatteryReading &r,bool previous) {
         if (!s.temperatures || temp<s.lowTemp) s.lowTemp=temp;
         if (!s.temperatures || temp>s.highTemp) s.highTemp=temp;
         ++s.temperatures;
+        lastTempAbs=lastRoundAbs;
         __atomic_store_n(&tb321fu_battery_temp_mc, temp * 10, __ATOMIC_RELEASE);
     }
 }
@@ -584,10 +587,12 @@ void batteryWorker(void *,wait_result_t) {
         for (unsigned k=0;k<TbFields;++k)
             if (!query(reading,epoch,k)) break;
         const int percent=tb321fu_battery_percent(&reading);
+        const uint64_t roundAbs=mach_absolute_time();
         IOSimpleLockLock(guard);
         if (!linked || generation!=epoch) {IOSimpleLockUnlock(guard);continue;}
         verifiedRound=0;
         ++counts.rounds;
+        lastRoundAbs=roundAbs;
         if (percent>=0) observe(counts,reading,consecutive>0);
         counts.last=reading;
         counts.percent=percent;
@@ -875,6 +880,26 @@ extern "C" uint32_t tb321fu_battery_get_charge_limit(void) {
     const uint32_t v = chgLimit.limitPct;
     IOSimpleLockUnlock(guard);
     return v;
+}
+
+// temp_ok refers to the last round. The thermal cache survives rejected rounds.
+extern "C" int tb321fu_pack_json(char *out,size_t room) {
+    if (!guard) return 0;
+    IOSimpleLockLock(guard);
+    const uint64_t roundAt=lastRoundAbs, tempAt=lastTempAbs;
+    const unsigned rounds=counts.rounds;
+    const bool up=linked, ok=counts.percent>=0 && temperatureValid(counts.last);
+    const int32_t cache=__atomic_load_n(&tb321fu_battery_temp_mc,__ATOMIC_ACQUIRE);
+    IOSimpleLockUnlock(guard);
+    if (!roundAt) return 0;
+
+    const uint64_t now=mach_absolute_time();
+    uint64_t ns=0, cacheNs=0;
+    absolutetime_to_nanoseconds(now-roundAt,&ns);
+    if (tempAt) absolutetime_to_nanoseconds(now-tempAt,&cacheNs);
+    return snprintf(out,room,
+        ",\"pack\":{\"round\":%u,\"linked\":%d,\"age_ms\":%llu,\"temp_ok\":%d,\"cache_mc\":%d,\"cache_age_ms\":%lld}",
+        rounds,up,ns/1000000ULL,ok,cache,tempAt ? static_cast<long long>(cacheNs/1000000ULL) : -1LL);
 }
 
 extern "C" unsigned tb321fu_battery_perf_report(char *out,size_t room) {
