@@ -90,7 +90,7 @@ def check_workspace(workspace: Path, pins_data: dict) -> tuple[bool, list[dict]]
                 "name": entry["name"],
                 "path": entry["path"],
                 "expected": entry["commit"],
-                "actual": cur or "(auto-bootstrapped on demand)",
+                "actual": cur or "(no HEAD)",
                 "ok": ok,
             })
             if not ok:

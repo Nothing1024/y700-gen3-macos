@@ -200,6 +200,15 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
             self.assertEqual(s16["new_last_4k"] + 1, s17["first_4k"])
             self.assertLessEqual(s16["safe_f2fs_shrink_bytes"] + 16 * 1024 * 1024, s16["new_bytes"])
 
+    def test_missing_metal2adreno_does_not_promise_automatic_setup(self) -> None:
+        sync = load_script_module("sync_deps", "scripts/sync-tb321fu-deps.py")
+        pins = tomllib.loads(sync.PINS_FILE.read_text(encoding="utf-8"))
+        m2a = next(r for r in pins["repo"] if r["name"] == "metal2adreno")
+        with tempfile.TemporaryDirectory() as workspace:
+            ok, rows = sync.check_workspace(Path(workspace), {"repo": [m2a]})
+        self.assertTrue(ok)
+        self.assertEqual(rows[0]["actual"], "(no HEAD)")
+
     def test_upstream_pins_and_zero_pii_hygiene(self) -> None:
         pins = tomllib.loads((REPO / "upstream-pins.toml").read_text(encoding="utf-8"))
         repos = pins.get("repo", [])
