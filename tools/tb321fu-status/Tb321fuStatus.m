@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Tb321fuStatus.app: lightweight native LSUIElement menu bar companion for Lenovo Legion Y700 Gen 3 (TB321FU) macOS 27.3.
-// - Live Retina menu bar summary (CPU%, RAM, Battery / Power) with zero-wakeup sleep pause
+// - Live Retina menu bar summary (CPU%, Battery %) with zero-wakeup sleep pause
 // - Lazy Control Center-style popover (reads kern.tb321fu.perf ONLY while open):
 //     * 4-cluster SM8650P CPU frequencies & TSENS temperatures
 //     * Adreno 750v2 GPU clock request & temp, Display resolution/refresh
@@ -404,6 +404,9 @@ static OSStatus requestCleanRestartToAndroid(void) {
         if (tot > 0 && self.prevIdle > 0) m->cpuPct = 100.0 * (double)(du + ds + dn) / (double)tot;
         self.prevUser = u; self.prevSys = s; self.prevIdle = i; self.prevNice = n;
     }
+
+    // Only the popover displays RAM usage. Keep the CPU baseline current above.
+    if (!self.popoverOpen) return;
 
     uint64_t memTotal = 0;
     size_t sz = sizeof(memTotal);
