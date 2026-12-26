@@ -145,6 +145,40 @@ class DriverObjAuditTests(unittest.TestCase):
         _, _, errs = self._run_with_mock("NewDriver.o", "", nm_m, "")
         self.assertTrue(any("forbidden weak external" in e for e in errs), errs)
 
+    def test_split_stack_frame_is_reported_once_without_changing_gate(self) -> None:
+        dis = """
+0000000000000000 <_split>:
+   0: d503237f pacibsp
+   4: a9ba57f6 stp x22, x21, [sp, #-0x60]!
+   8: a9057bfd stp x29, x30, [sp, #0x50]
+   c: 910143fd add x29, sp, #0x50
+  10: d10783ff sub sp, sp, #0x1e0
+"""
+        with mock.patch("sys.stderr") as stderr:
+            result = self._run_with_mock("Example.o", "", "", dis)
+        self.assertEqual(result, ({"Example.o": 480}, 0, []))
+        stderr.write.assert_called_once_with(
+            "NOTE: Example.o: _split frame 576 B (96 B STP + 480 B SUB, max_stack and limit use SUB only)\n"
+        )
+
+    def test_split_stack_note_stays_within_one_prologue(self) -> None:
+        dis = """
+0000000000000000 <_boundary>:
+   0: a9be57f6 stp x22, x21, [sp, #-32]!
+   4: d10783ff sub sp, sp, #480
+0000000000000008 <_saveOnly>:
+   8: a9ba57f6 stp x22, x21, [sp, #-96]!
+   c: a8c657f6 ldp x22, x21, [sp], #96
+  10: d65f03c0 ret
+0000000000000014 <_subOnly>:
+  14: d10803ff sub sp, sp, #512
+  18: a9057bfd stp x29, x30, [sp, #80]
+"""
+        with mock.patch("sys.stderr") as stderr:
+            result = self._run_with_mock("Example.o", "", "", dis)
+        self.assertEqual(result, ({"Example.o": 512}, 0, []))
+        stderr.write.assert_not_called()
+
     def test_blocks_non_isv_mmio_writeback_and_pair(self) -> None:
         dis = """
 0000000000000000 <_barRd32>:

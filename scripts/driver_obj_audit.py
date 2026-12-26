@@ -13,11 +13,14 @@ Blocks on:
      prefixes, preventing XnuPrelink chained-fixup failures on Apple symbols).
   2) Any `___chkstk_darwin` (>= 4 KiB single-function stack frame) outside the
      frozen legacy allowlist.
-  3) Any per-function stack allocation > 512 B (or above frozen legacy ceiling
+  3) Any immediate `sub sp, sp, #N` > 512 B (or above frozen legacy ceiling
      for pre-existing verified drivers; ceilings must never be raised).
   4) Any standalone MMIO helper violating Gunyah EL2 ISV=1 single-instruction
      ldr/str rules (no non-sp ldp/stp, no pre/post-indexed writeback, required
      single-instruction access width).
+
+For split prologues above 512 B, a separate note includes the pre-indexed
+STP allocation. The stack gate and max_stack still use the SUB immediate.
 """
 
 from __future__ import annotations
@@ -116,6 +119,20 @@ ALLOWED_WEAK_EXTERNAL_EXACT: frozenset[str] = frozenset({
 
 _WEAK_MACHO_RE = re.compile(r"\(undefined\)\s+weak\s+external\s+(\S+)")
 
+# Match only a contiguous arm64e entry sequence. The offset stores save
+# registers in space already allocated by the first STP with writeback.
+_INSN = r"[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]{8}[ \t]+"
+_IMM = r"(?:0x[0-9a-f]+|[0-9]+)"
+_SPLIT_FRAME_RE = re.compile(
+    r"^[0-9a-f]+ <([^\n]+)>:\n"
+    rf"(?:{_INSN}pacibsp\n)?"
+    rf"{_INSN}stp[ \t]+x\d+, x\d+, \[sp, #-({_IMM})\]!\n"
+    rf"(?:{_INSN}stp[ \t]+x\d+, x\d+, \[sp, #{_IMM}\]\n)*"
+    rf"(?:{_INSN}add[ \t]+x29, sp, #{_IMM}\n)?"
+    rf"{_INSN}sub[ \t]+sp, sp, #({_IMM})$",
+    re.MULTILINE,
+)
+
 # Symbol classifier for standalone MMIO helpers audited for Gunyah EL2 ISV=1.
 _MMIO_RD32_RE = re.compile(
     r"(barRd32|mmioRd32|kitRead32|_bt_rd32|4rd32Em$|^_read32$)"
@@ -199,6 +216,15 @@ def _audit_one_object(
 
     has_chkstk = "___chkstk_darwin" in nm_u
     dis_out = subprocess.check_output([llvm_objdump, "-dr", str(obj_path)], text=True)
+
+    # Report split frames separately. Frozen ceilings apply to the SUB below.
+    for symbol, save, alloc in _SPLIT_FRAME_RE.findall(dis_out):
+        saved, local = int(save, 0), int(alloc, 0)
+        if saved + local > DEFAULT_MAX_STACK:
+            sys.stderr.write(
+                f"NOTE: {name}: {symbol} frame {saved + local} B "
+                f"({saved} B STP + {local} B SUB, max_stack and limit use SUB only)\n"
+            )
 
     fn = "<unknown>"
     limit = LEGACY_STACK_CEILING.get(name, DEFAULT_MAX_STACK)
