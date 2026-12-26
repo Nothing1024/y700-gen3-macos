@@ -63,6 +63,16 @@ static int64_t sysctlInt64(const char *name, int64_t def = -1) {
     return def;
 }
 
+// Reports get shared, so redact the diagd bearer token as tb321fu-collect-diag does.
+static NSString *redactedBootargs() {
+    NSMutableString *s = [NSMutableString stringWithUTF8String:sysctlStr("kern.bootargs").c_str()];
+    [s replaceOccurrencesOfString:@"(tb321fu-diagd-token=)\\S+"
+                       withString:@"$1<REDACTED-TOKEN>"
+                          options:NSRegularExpressionSearch
+                            range:NSMakeRange(0, s.length)];
+    return s;
+}
+
 struct PerfSnap {
     double d_mhz[4] = {};
     double d_temp[4] = {};
@@ -1292,7 +1302,7 @@ int main(int argc, char **argv) {
             @"perflevel1_l2": @(sysctlInt64("hw.perflevel1.l2cachesize")),
             @"feat_aes": @(sysctlInt64("hw.optional.arm.FEAT_AES")),
             @"feat_sha256": @(sysctlInt64("hw.optional.arm.FEAT_SHA256")),
-            @"bootargs": @(sysctlStr("kern.bootargs").c_str()),
+            @"bootargs": redactedBootargs(),
         };
 
         NSMutableDictionary *report = [NSMutableDictionary dictionary];
