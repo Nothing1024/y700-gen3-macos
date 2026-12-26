@@ -68,7 +68,8 @@ def stage_qcom_iris(force: bool = False) -> None:
 
 
 def stage_qca_bluetooth(force: bool = False) -> None:
-    if not force and (BT_WORK / "src/qbt_tty.c").is_file() and (BT_WORK / "out/linux/btqca.c").is_file():
+    required = ("src/qbt_tty.c", "out/linux/btqca.c", "out/linux/btqca.h")
+    if not force and all((BT_WORK / name).is_file() for name in required):
         print(f"[OK] QcaBluetooth-work already staged at {BT_WORK}")
         return
 
