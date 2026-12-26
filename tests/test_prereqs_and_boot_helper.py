@@ -94,6 +94,24 @@ class PrereqsAndBootHelperTests(unittest.TestCase):
             self.assertTrue(bk_res["ok"])
             self.assertTrue(bk_res["has_sha256sums"])
 
+    def test_prereqs_rejects_truncated_boot_image(self) -> None:
+        m = load_prereqs_mod()
+        needed = 4096 + 1024  # header page + kernel_size written by make_boot_v4()
+        with tempfile.TemporaryDirectory(prefix="tb321fu-prereq-") as td:
+            img = Path(td) / "tb321fu_macos27_wave6_live.img"
+            make_boot_v4(img, needed)
+            res = m.inspect_boot_image(img)
+            self.assertTrue(res["ok"])
+            self.assertNotIn("error", res)
+
+            # Cut inside the kernel, right after the header page, and inside the header page
+            for size in (needed - 1, 4096, 64):
+                with self.subTest(size=size):
+                    make_boot_v4(img, size)
+                    res = m.inspect_boot_image(img)
+                    self.assertFalse(res["ok"])
+                    self.assertIn("truncated", res["error"])
+
     def test_boot_helper_safety_guards_with_mock_fastboot(self) -> None:
         # Ensure boot-tb321fu-macos.sh contains zero fastboot flash/erase invocations
         sh_text = BOOT_SH_PATH.read_text(encoding="utf-8")

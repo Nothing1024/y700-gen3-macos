@@ -157,9 +157,13 @@ def inspect_boot_image(path: Path) -> dict[str, Any]:
     name_low = path.name.lower()
     is_dev_diagd = ("diagd" in name_low) or ("_dev_" in name_low)
     is_initdata = "initdata" in name_low
+    image_ok = magic_ok and hdr_ver == 4
+    if image_ok and size < 4096 + kernel_size:  # v4: one 4 KiB header page, then the kernel
+        image_ok = False
+        res["error"] = f"truncated: header page + kernel need {4096 + kernel_size} bytes, file has {size}"
 
     res.update({
-        "ok": magic_ok and hdr_ver == 4,
+        "ok": image_ok,
         "size_bytes": size,
         "size_mib": round(size / float(1024 * 1024), 2),
         "sha256": h.hexdigest(),
@@ -373,7 +377,8 @@ def main(argv: list[str] | None = None) -> int:
         report["image"] = im
         if not im["ok"]:
             report["ok"] = False
-            report["errors"].append(f"Invalid boot image: {args.image}")
+            reason = f" ({im['error']})" if "error" in im else ""
+            report["errors"].append(f"Invalid boot image: {args.image}{reason}")
         elif im["is_dev_diagd"]:
             report["warnings"].append("Image appears to be a dev/diagd build (pure-RAM fastboot boot only; NEVER flash to boot_b)")
         if im.get("is_initdata"):
