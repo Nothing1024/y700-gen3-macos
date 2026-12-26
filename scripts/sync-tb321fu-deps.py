@@ -141,6 +141,9 @@ def sync_workspace(workspace: Path, pins_data: dict, include_optional: bool = Fa
                 elif not sub_ok:
                     subprocess.run(["git", "-C", str(sub_dir), "fetch", "origin", sub["commit"]], check=False)
                     subprocess.run(["git", "-C", str(sub_dir), "checkout", sub["commit"]], check=True)
+                if sub["path"] == "Mu_Basecore":
+                    # BaseTools does not build without this nested submodule; it needs no other
+                    subprocess.run(["git", "-C", str(sub_dir), "submodule", "update", "--init", "--", "BaseTools/Source/C/BrotliCompress/brotli"], check=True)
         print(f"[OK] {entry['name']} @ {entry['commit'][:12]} ({dest})")
 
     # Overlay shipped TB321FU UEFI board package into mu-silicium
