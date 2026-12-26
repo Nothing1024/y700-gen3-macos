@@ -2,11 +2,13 @@
 // tb321fu-bench: Self-contained offline native CPU + GPU + Sustained Thermal benchmark suite
 // for Lenovo Legion Y700 Gen 3 (TB321FU / SM8650P / Adreno 750v2) on macOS 27.3 (arm64e).
 // Outputs deterministic JSON + human-readable summary for strict before/after comparisons.
+// `--suite idle` (not part of `all`) reports idle timer/IPI rates instead of running a load.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <arm_neon.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1272,6 +1274,75 @@ static NSDictionary *runThermalSoak(GpuCtx &g, int soakSec) {
     };
 }
 
+// -------------------- IDLE INTERRUPT RATES --------------------
+
+struct IrqSnap {
+    uint64_t ns = 0;
+    uint64_t timer = 0;
+    uint64_t ipi = 0;
+};
+
+// Interrupt counts since boot, summed over all CPUs. Read-only, needs no root.
+static bool readIrqSnap(IrqSnap &s) {
+    natural_t ncpu = 0;
+    processor_info_array_t info = nullptr;
+    mach_msg_type_number_t n = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_STAT64, &ncpu, &info, &n) != KERN_SUCCESS) return false;
+    s = IrqSnap{};
+    s.ns = nowNs();
+    const auto *cpu = reinterpret_cast<const processor_cpu_stat64_data_t *>(info);
+    for (natural_t i = 0; i < ncpu; ++i) {
+        s.timer += cpu[i].timer_cnt;
+        s.ipi += cpu[i].ipi_cnt;
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(info), n * sizeof(integer_t));
+    return true;
+}
+
+// The 5 s settle and 5 x 10 s windows are fixed so that reports stay comparable. When comparing
+// kernels, also match lock state, power source and uptime_s: with the screen locked, one TB321FU
+// boot fell from ~1000 timer interrupts/s at 141 s to ~560/s at 270-750 s and ~385/s at 2.2 h.
+// Repeat over several boots; one boot per kernel cannot separate a change from boot-to-boot
+// variation. The rates name no interrupt source and are not a power measurement.
+static NSDictionary *runIdleSuite() {
+    const int windows = 5;
+    timeval boot = {};
+    size_t len = sizeof(boot);
+    sysctlbyname("kern.boottime", &boot, &len, nullptr, 0);
+    const long uptime = time(nullptr) - boot.tv_sec;
+
+    printf("[IDLE] uptime=%lds, settling 5s, then %d x 10s windows. Leave the device untouched...\n", uptime, windows);
+    fflush(stdout);
+    sleep(5);
+
+    IrqSnap snap[windows + 1];
+    for (int i = 0; i <= windows; ++i) {
+        if (i) sleep(10);
+        if (!readIrqSnap(snap[i])) return nil;
+    }
+
+    NSMutableArray *samples = [NSMutableArray arrayWithCapacity:windows];
+    double timer[windows], ipi[windows];
+    for (int i = 0; i < windows; ++i) {
+        const double sec = double(snap[i + 1].ns - snap[i].ns) * 1e-9;
+        timer[i] = double(snap[i + 1].timer - snap[i].timer) / sec;
+        ipi[i] = double(snap[i + 1].ipi - snap[i].ipi) / sec;
+        printf("  [%d/%d] %.3fs timer=%.1f/s ipi=%.1f/s\n", i + 1, windows, sec, timer[i], ipi[i]);
+        [samples addObject:@{@"interval_s": @(sec), @"timer_per_s": @(timer[i]), @"ipi_per_s": @(ipi[i])}];
+    }
+    std::sort(timer, timer + windows);
+    std::sort(ipi, ipi + windows);
+    printf("[IDLE] median timer=%.1f/s (%.1f-%.1f) ipi=%.1f/s\n",
+           timer[windows / 2], timer[0], timer[windows - 1], ipi[windows / 2]);
+
+    return @{
+        @"uptime_s": @(uptime),
+        @"timer_per_s_median": @(timer[windows / 2]),
+        @"ipi_per_s_median": @(ipi[windows / 2]),
+        @"windows": samples,
+    };
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1291,6 +1362,7 @@ int main(int argc, char **argv) {
         PerfSnap pre = readPerfSnap();
         NSDictionary *envInfo = @{
             @"osversion": @(sysctlStr("kern.osversion").c_str()),
+            @"build_id": @(sysctlStr("kern.tb321fu.build_id").c_str()),
             @"osproductversion": @(sysctlStr("kern.osproductversion").c_str()),
             @"model": @(sysctlStr("hw.model").c_str()),
             @"brand": @(sysctlStr("machdep.cpu.brand_string").c_str()),
@@ -1326,6 +1398,10 @@ int main(int argc, char **argv) {
         if ((suite == "all" || suite == "thermal" || suite == "quick") && gpuOk && soakSec > 0) {
             report[@"thermal_soak"] = runThermalSoak(gctx, soakSec);
         }
+        if (suite == "idle") {
+            report[@"idle"] = runIdleSuite();
+            if (!report[@"idle"]) fprintf(stderr, "[ERROR] Interrupt counters unavailable\n");
+        }
 
         report[@"postflight"] = snapToDict(readPerfSnap());
 
@@ -1339,6 +1415,7 @@ int main(int argc, char **argv) {
                 printf("[OK] Wrote JSON report -> %s\n", jsonOut.c_str());
             }
         }
-        return 0;
+        // Without its counters an idle run has no result, so scripts must not see success.
+        return suite == "idle" && !report[@"idle"] ? 1 : 0;
     }
 }
