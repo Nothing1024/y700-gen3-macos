@@ -308,6 +308,18 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
             self.assertEqual((synced / needed / header).read_text(encoding="utf-8"), "v2")
             self.assertTrue(built.is_file())
 
+            # --check must report an empty brotli, and accept plain files (a tarball snapshot has no brotli/.git)
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
+            git(synced / needed, "checkout", "-q", "HEAD~1")
+            self.assertFalse(smod.check_workspace(workspace, pins)[0], "--check accepts a stale brotli commit")
+            smod.sync_workspace(workspace, pins)
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
+            git(synced, "submodule", "--quiet", "deinit", "-f", "--", needed)
+            self.assertFalse(smod.check_workspace(workspace, pins)[0], f"--check reports OK without {needed}")
+            (synced / needed / header).parent.mkdir(parents=True)
+            (synced / needed / header).write_text("v2", encoding="utf-8")
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
+
     def test_proprietary_manifest_and_pil_reassembly(self) -> None:
         import struct
 
