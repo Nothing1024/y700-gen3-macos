@@ -3,7 +3,7 @@
 // - Live Retina menu bar summary (CPU%, RAM, Battery / Power) with zero-wakeup sleep pause
 // - Lazy Control Center-style popover (reads kern.tb321fu.perf ONLY while open):
 //     * 4-cluster SM8650P CPU frequencies & TSENS temperatures
-//     * Adreno 750v2 GPU freq & temp, Display resolution/refresh
+//     * Adreno 750v2 GPU clock request & temp, Display resolution/refresh
 //     * Battery %, Voltage, Power (W), Temperature (deci-Kelvin -> C), Cycle Count
 //     * Quick 4-way screen rotation (0° / 90° / 180° / 270°) via tb321fu-rotated
 //     * Quick On-Screen Keyboard toggle via tb321fu-osk
@@ -160,6 +160,12 @@ static void readPerfDetail(TbMetrics *m) {
     }
 }
 
+static NSString *gpuDisplayLabel(const TbMetrics *m) {
+    NSString *gpuRequest = m->gpuMHz > 0 ? [NSString stringWithFormat:@"%dMHz", m->gpuMHz] : @"—";
+    return [NSString stringWithFormat:@"Adreno 750 %@ %@ %.1f°C · %dx%d@%dHz",
+            L(@"req", @"请求"), gpuRequest, m->gpuC, m->dispW, m->dispH, m->dispHz];
+}
+
 static void readDisplayAndDisk(TbMetrics *m) {
     CGDirectDisplayID d = CGMainDisplayID();
     if (d) {
@@ -295,7 +301,8 @@ static OSStatus requestCleanRestartToAndroid(void) {
 
     self.lblCpu = [self makeLabel:monoFont color:NSColor.labelColor];
     self.lblClusters = [self makeLabel:monoFont color:NSColor.secondaryLabelColor];
-    self.lblGpuDisp = [self makeLabel:monoFont color:NSColor.labelColor];
+    self.lblGpuDisp = [self makeLabel:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]
+                                 color:NSColor.labelColor];
     self.lblMemDisk = [self makeLabel:monoFont color:NSColor.labelColor];
     self.lblBatt = [self makeLabel:monoFont color:NSColor.labelColor];
     self.lblNet = [self makeLabel:monoFont color:NSColor.secondaryLabelColor];
@@ -459,8 +466,7 @@ static OSStatus requestCleanRestartToAndroid(void) {
                                m.cpuPct, m.d2MHz, m.d2C];
     self.lblClusters.stringValue = [NSString stringWithFormat:@"A720H %.0fM(%.0f°C) · A720L %.0fM · A520 %.0fM",
                                     m.d3MHz, m.d3C, m.d1MHz, m.d0MHz];
-    self.lblGpuDisp.stringValue = [NSString stringWithFormat:@"GPU Adreno 750 %dMHz %.1f°C · %dx%d@%dHz",
-                                   m.gpuMHz > 0 ? m.gpuMHz : 903, m.gpuC, m.dispW, m.dispH, m.dispHz];
+    self.lblGpuDisp.stringValue = gpuDisplayLabel(&m);
     self.lblMemDisk.stringValue = [NSString stringWithFormat:@"RAM %.1f/%.1fG · Data %.1f/%.1fG free",
                                    m.memUsedGiB, m.memTotalGiB, m.diskFreeGiB, m.diskTotalGiB];
     self.lblBatt.stringValue = [NSString stringWithFormat:@"%@ %d%% · %.2fV · %+.1fW · %.1f°C (%d cyc)",
