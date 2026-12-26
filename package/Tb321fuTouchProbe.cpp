@@ -579,11 +579,12 @@ void touchThread(void *, wait_result_t) {
 
         for (;;) {
             if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
+                // Cancel before publishing an empty frame so sleep cannot complete a tap.
+                if (&tb321fu_touch_screen_cancel) tb321fu_touch_screen_cancel();
                 if (ptState.mask != 0) {
                     memset(&ptState, 0, sizeof(ptState));
                     publishContacts(ptState, s->orient, nullptr, nullptr, nullptr);
                 }
-                if (&tb321fu_touch_screen_cancel) tb321fu_touch_screen_cancel();
                 while (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
                     assert_wait_timeout((event_t)&gIrqEvents, THREAD_UNINT, 250u, 1000u * NSEC_PER_USEC);
                     if (!__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {

@@ -12,6 +12,7 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdint.h>
 #include "Tb321fuTouchGesture.h"
+#include "Tb321fuNvtProtocol.h"
 
 using namespace tb321futouch;
 
@@ -20,6 +21,38 @@ static constexpr int32_t kMaxY = 25600;
 
 static void liftAll(TbGestureEngine &eng, uint64_t t, TbGestureOutput &out) {
     eng.update(nullptr, 0, kMaxX, kMaxY, t, out);
+}
+
+static void test_sleep_during_touch(bool native) {
+    TbGestureEngine eng;
+    eng.reset(TB_TOUCH_MODE_TRACKPAD);
+    TbGestureOutput out;
+    TbGestureContact finger = {1, 8000, 12000};
+    eng.update(&finger, 1, kMaxX, kMaxY, 100, out);
+
+    tb_nvt_pt_state ptState = {};
+    ptState.mask = 1;
+    struct { unsigned orient; } state = {};
+    auto *s = &state;
+    unsigned published = 0;
+    auto cancel = [&] { eng.resetContacts(); };
+    auto *hook = native ? &cancel : nullptr;
+    auto publishContacts = [&](const tb_nvt_pt_state &pt, unsigned, unsigned *, int *, int *) {
+        assert(!pt.mask);
+        ++published;
+        if (!native) return;  // The fallback still needs a zero-contact frame.
+        liftAll(eng, 200, out);
+        assert(!out.sendRel && !out.clickPulseBtn && out.action == TB_ACT_NONE);
+    };
+#define tb321fu_touch_screen_cancel (*hook)
+#include "sleep.inc"
+#undef tb321fu_touch_screen_cancel
+    assert(published == 1);
+    if (!native) return;
+
+    eng.update(&finger, 1, kMaxX, kMaxY, 300, out);
+    liftAll(eng, 380, out);
+    assert(out.sendRel && out.clickPulseBtn == 1);
 }
 
 static void test_action_ring() {
@@ -277,6 +310,8 @@ int main() {
     test_direct_to_3f_cancels_screen_cleanly();
     test_4f_pinch_and_spread();
     test_trackpad_tap_drag_scroll_inertia_pinch_and_bezel();
+    test_sleep_during_touch(true);
+    test_sleep_during_touch(false);
     printf("PASS: all Tb321fuTouchGesture tests passed under ASan+UBSan\n");
     return 0;
 }
@@ -288,6 +323,12 @@ class TouchGestureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="tb321fu-gesture-test-") as td:
             src = Path(td) / "harness.cpp"
             exe = Path(td) / "harness"
+            # Exercise the actual sleep-entry calls up to the first wait.
+            probe = (PKG / "Tb321fuTouchProbe.cpp").read_text()
+            entry = "if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {"
+            start = probe.index(entry) + len(entry)
+            end = probe.index("while (__atomic_load_n(&gTouchAsleep", start)
+            (Path(td) / "sleep.inc").write_text(probe[start:end])
             src.write_text(HARNESS)
             subprocess.run(
                 [
