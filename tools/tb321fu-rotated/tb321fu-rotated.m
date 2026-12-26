@@ -409,6 +409,16 @@ int main(int argc, char **argv) {
                     printf("\n");
                     CFRelease(modes);
                 }
+                CGDisplayModeRef current = CGDisplayCopyDisplayMode(d);
+                if (current) {
+                    printf("current_mode=%zux%zu backing_px=%zux%zu mode_hz=%.3f\n",
+                           CGDisplayModeGetWidth(current), CGDisplayModeGetHeight(current),
+                           CGDisplayModeGetPixelWidth(current), CGDisplayModeGetPixelHeight(current),
+                           CGDisplayModeGetRefreshRate(current));
+                    CGDisplayModeRelease(current);
+                } else {
+                    printf("current_mode=unavailable\n");
+                }
             }
             return gMp.ready ? 0 : 1;
         }
