@@ -430,6 +430,8 @@ new_digital_power_color = '''    IOReturn getDigitalModeBlock(task_t, uint32_t b
     }
     IOReturn setAPIPowerState(unsigned long ordinal, IOService *) override {
         if (ordinal > 1 || !logicalPM || !primary || !bootMapping) return kIOReturnUnsupported;
+        // Count eligible requests even when the display refuses the transition.
+        __atomic_add_fetch(&native_legacy_api_power_requests[ordinal], 1u, __ATOMIC_RELAXED);
         if (!ordinal) return kIOReturnUnsupported;
         auto *loop = getWorkLoop();
         if (!loop) return kIOReturnNotReady;
@@ -533,6 +535,7 @@ for old_s, new_s in (
 dpu_irq_helpers = '''
 extern "C" IOReturn armcpu_spi_attach_owned(uint32_t,void(*)(void*),void*,uint32_t*) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_mask_owned(uint32_t,void*,bool) __attribute__((weak_import));
+extern "C" { uint32_t native_legacy_api_power_requests[2]; }
 static IOMemoryMap *gTbMdssMap=nullptr;
 static volatile uint32_t *volatile gTbDpuMdss=nullptr;
 static volatile uint32_t *volatile gTbDpuMdp=nullptr;

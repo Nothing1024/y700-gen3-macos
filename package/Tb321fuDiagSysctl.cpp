@@ -140,6 +140,7 @@ extern volatile uint32_t tb321fu_usb27_power_ons __attribute__((weak_import));
 extern volatile uint32_t tb321fu_usb27_resets __attribute__((weak_import));
 extern volatile uint32_t tb321fu_usb27_maps __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+extern uint32_t native_legacy_api_power_requests[2] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern void native_legacy_dpu_irq_stats(uint32_t out[8]) __attribute__((weak_import));
@@ -347,6 +348,16 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 			used += fn(buf + used, sizeof(buf) - used);
 		}
 	}
+	const size_t limit = req->oldptr && req->oldlen < sizeof(buf) ? req->oldlen : sizeof(buf);
+	// API requests only. A request does not imply a board sleep or wake.
+	if (&native_legacy_api_power_requests && used < limit) {
+		const int n = snprintf(buf + used, limit - used,
+		    "TB321FU display-pm: off_req=%u on_req=%u\n",
+		    __atomic_load_n(&native_legacy_api_power_requests[0], __ATOMIC_RELAXED),
+		    __atomic_load_n(&native_legacy_api_power_requests[1], __ATOMIC_RELAXED));
+		if (n > 0 && static_cast<size_t>(n) < limit - used) used += static_cast<size_t>(n);
+	}
+	if (used < limit) buf[used] = '\0'; // Discard any partial last row.
 	return SYSCTL_OUT(req, buf, used + 1u);
 }
 
