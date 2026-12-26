@@ -289,6 +289,20 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             emod.join_pil_mbn({"b00": b00, "b01": b01, "b02": b02, "mdt": b00 + b"TAMPERED"})
 
+    def test_ramrec_refuses_diag_before_build(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_script_module("pack_ramrec", "scripts/pack-tb321fu-gpt-ramrec.py")
+        argv = ["ramrec", "--plan-dir", "plan", "--boot-img", "boot.img", "--recovery-img", "recovery.img"]
+        with patch.object(mod, "build_ramrec_images") as build:
+            with patch("sys.argv", argv + ["--modes", "check,diag"]):
+                with self.assertRaisesRegex(SystemExit, "Unsupported mode 'diag'"):
+                    mod.main()
+            build.assert_not_called()
+            with patch("sys.argv", argv):
+                mod.main()
+            self.assertEqual(build.call_args.kwargs["modes"], ("check", "apply_bl", "rollback_clear"))
+
     def test_gpt_ramrec_cpio_sepolicy_and_worker_guards(self) -> None:
         import struct
 
@@ -328,6 +342,9 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
             "backup_lba": 123365115,
             "sha256": {k: "a" * 64 for k in ("gpt-primary.before", "gpt-backup.before", "gpt-primary.after", "gpt-backup.after")},
         }
+        # No diagnostic mode may fall through to the GPT write path.
+        with self.assertRaisesRegex(ValueError, "Invalid mode: diag"):
+            rmod.render_worker_script("diag", meta)
         apply_sh = rmod.render_worker_script("apply_bl", meta).decode("utf-8")
         self.assertIn("grep -E ' /data |sda16|/dev/block/dm-' /proc/mounts", apply_sh)
         self.assertLess(apply_sh.index("WRITING_BACKUP_GPT(after)"), apply_sh.index("WRITING_PRIMARY_GPT(after)"))

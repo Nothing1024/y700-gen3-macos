@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
 TOOL_SRC_DIR = REPO / "tools/tb321fu-gpt-ramrec"
 
-VALID_MODES = ("check", "apply", "apply_bl", "rollback", "rollback_clear", "diag")
+VALID_MODES = ("check", "apply", "apply_bl", "rollback", "rollback_clear")
 LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
 SELINUX_MAGIC = 0xF97CFF8C
 
