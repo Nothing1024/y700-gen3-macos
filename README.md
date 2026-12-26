@@ -244,7 +244,8 @@ env -u SDKROOT python3 scripts/stage-tb321fu-wifi-runtime.py .cache/tb321fu-wifi
 python3 scripts/check-tb321fu-prereqs.py --serial <DEVICE_SERIAL>
 
 # 2. 写入或无损升级 sda17 系统窗口（默认 --preserve-data，12 项护栏 + SHA-256 回读）
-python3 scripts/stream-tb321fu-sda17-root.py --serial <DEVICE_SERIAL> --image <userdata-root.img> --dry-run
+# --expected-slot 默认为 _b。请用操作前记录的本机活动槽后缀（_a 或 _b）替换 <RECORDED_SLOT>。
+python3 scripts/stream-tb321fu-sda17-root.py --serial <DEVICE_SERIAL> --image <userdata-root.img> --expected-slot "<RECORDED_SLOT>" --dry-run
 
 # 3. 打包发行版镜像（无 diagd，autoreset=0）
 env -u SDKROOT python3 scripts/pack-tb321fu-macos27-gate2.py --tag wave6_als_lock --live-only --autoreset 0

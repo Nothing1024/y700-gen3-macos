@@ -278,10 +278,12 @@ ROOT_IMG="../refs/UniXNU/out/tb321fu/macos-27.3-26C5035r/tb321fu_macos/userdata/
 START512=$(adb -s "$SERIAL" shell "su -c 'cat /sys/class/block/sda17/start'" | tr -d '\r\n')
 SIZE512=$(adb -s "$SERIAL" shell "su -c 'cat /sys/class/block/sda17/size'" | tr -d '\r\n')
 
+# 预检和写入都沿用第 2 步备份时记录的 SLOT（_a 或 _b）。槽位不符时请暂停操作，核对备份记录。
 # 1. 只读预检（0 字节写入）
 python3 scripts/stream-tb321fu-sda17-root.py \
   --serial "$SERIAL" \
   --image "$ROOT_IMG" \
+  --expected-slot "$SLOT" \
   --expected-start-512 "$START512" \
   --expected-size-512 "$SIZE512" \
   --wipe-data \
@@ -291,6 +293,7 @@ python3 scripts/stream-tb321fu-sda17-root.py \
 python3 scripts/stream-tb321fu-sda17-root.py \
   --serial "$SERIAL" \
   --image "$ROOT_IMG" \
+  --expected-slot "$SLOT" \
   --expected-start-512 "$START512" \
   --expected-size-512 "$SIZE512" \
   --wipe-data

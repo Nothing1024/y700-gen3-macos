@@ -14,6 +14,8 @@ erasing `/System/Volumes/Data` or Android `sda16`**.
    (`PARTN=17`, `PARTNAME=unixnu`, `sda16` Android userdata cleanly shrunk and `e2fsck`/`fsck.f2fs` clean).
 2. **Full Backup** of LUN0 primary/backup GPT (`dd if=/dev/block/sda bs=4096 count=64`) and
    important macOS user files before running any `sda17` System stream.
+   Record the active slot suffix (`_a` or `_b`) for this device before the upgrade.
+   Use that value for `<RECORDED_SLOT>` in both the dry run and the write.
 3. **Target IPSW** downloaded and SHA-256 verified inside `UniXNU` upstream profile (`26C62`).
 
 ---
@@ -47,6 +49,7 @@ hard-blocks any System image that would exceed `DATA_WINDOW_START_BYTES = 17,603
      --image /path/to/26C62/userdata/userdata-root.img \
      --expected-start-512 <SDA17_START_512> \
      --expected-size-512 <SDA17_SIZE_512> \
+     --expected-slot "<RECORDED_SLOT>" \
      --preserve-data \
      --dry-run
    ```

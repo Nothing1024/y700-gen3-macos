@@ -5,7 +5,7 @@
 Enforces all TB321FU dual-boot non-negotiable redlines:
   - Always passes explicit `-s <serial>` to adb (never broadcasts to default device).
   - Refuses any path other than `/dev/block/sda17` (hard-blocks sda16 / Android userdata).
-  - Verifies live model=TB321FU, expected serial, slot=_b, PARTN=17, PARTNAME=unixnu,
+  - Verifies live model=TB321FU, expected serial, expected slot (default _b), PARTN=17, PARTNAME=unixnu,
     expected 512B start LBA, partition size >= image size (supports both 32 GiB and 150 GiB
     expanded sda17 layouts), unmounted status in /proc/mounts, and blockdev --getsize64.
   - Lossless `--preserve-data` mode (DEFAULT SAFE MODE): strictly enforces that the streamed
@@ -134,6 +134,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--serial", required=True, help="Explicit adb device serial (always passed via -s)")
     ap.add_argument("--image", required=True, type=Path, help="Path to userdata-root.img")
     ap.add_argument("--meta", type=Path, default=None, help="Path to userdata-root.json (defaults beside --image)")
+    ap.add_argument("--expected-slot", choices=("_a", "_b"), default="_b", help="Require this active slot without switching it")
     ap.add_argument("--target", default=TARGET_DEV, help="Target block device (hard-locked to /dev/block/sda17)")
     ap.add_argument("--expected-start-512", type=int, default=DEFAULT_32G_START_512,
                     help="Expected /sys/class/block/sda17/start (512B sectors)")
@@ -194,6 +195,7 @@ def main(argv: list[str] | None = None) -> None:
         validate_live_guards(
             snap=snap,
             expected_serial=args.serial,
+            expected_slot=args.expected_slot,
             expected_start_512=args.expected_start_512,
             expected_size_512=args.expected_size_512,
         )
