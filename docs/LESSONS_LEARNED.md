@@ -13,7 +13,7 @@
 - **固化规避红线**：
   1. 任何缩容前强制要求用户全量备份 Android 个人数据；
   2. 缩容前必须删除 `/data/apex/decompressed/*.decompressed.apex`（可再生缓存，开机自动从只读 `/system/apex/*.capex` 重建）；
-  3. 缩容后**严禁进入 Android**，必须立刻 `adb reboot bootloader` 原子写入新 GPT，写完后再冷启原厂 Android 验稳零 `dm-verity` 报错，最后再动 `sda17`。
+  3. 缩容后**严禁进入 Android**，必须立刻 `adb -s <SERIAL> reboot bootloader`，先写入并回读校验备份 GPT，再写入并回读校验主 GPT，写完后再冷启原厂 Android 验稳零 `dm-verity` 报错，最后再动 `sda17`。
 
 ### L-02：TB321FU `recovery_<slot>` 为 GKI Boot v4 纯 ramdisk，ABL 拒绝直接启动带内核镜像
 - **真实现象**：将发行版 `*_live.img`（`kernel_size=68.56 MiB`）刷入 `recovery_b` 并 `fastboot reboot recovery` 后，ABL 安全回弹 Fastboot 且置 `slot-unbootable:b=yes`。
