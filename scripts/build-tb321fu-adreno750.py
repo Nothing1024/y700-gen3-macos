@@ -138,6 +138,8 @@ def build_cpu_count(recipe: Path) -> None:
     def exports(file):
         return set(subprocess.check_output(['xcrun','nm','-gjU',str(file)],text=True).splitlines())
     if exports(obj)!=exports(dest/'ArmCpu.o'):raise SystemExit('Unexpected ArmCpu symbol changes')
+    # This replacement is packaged separately from the GPU objects audited in main().
+    subprocess.run([sys.executable, DEVICE_DIR / 'scripts/driver_obj_audit.py', obj], check=True)
     library=folder/'libArmCpu.a'
     library.unlink(missing_ok=True)
     subprocess.run(['xcrun','ar','rcs',library,obj],check=True)
