@@ -88,7 +88,7 @@ static void writeState(bool active, bool manual) {
 @implementation TbGameModeApp
 
 - (void)enterGameMode {
-    if (self.active) return;
+    if (self.active || self.asleep) return;
     self.active = YES;
     int lpm = 0;
     size_t sz = sizeof(lpm);
@@ -113,18 +113,19 @@ static void writeState(bool active, bool manual) {
 }
 
 - (void)exitGameMode {
+    self.highGpuStreak = 0;
     if (!self.active) return;
     self.active = NO;
-    self.highGpuStreak = 0;
     if (self.pmAssertion != kIOPMNullAssertionID) {
         IOPMAssertionRelease(self.pmAssertion);
         self.pmAssertion = kIOPMNullAssertionID;
     }
-    if (self.savedLpm != 0) {
+    // thermald may already have mirrored a switch out of Low Power Mode.
+    if (self.savedLpm != 0 && NSProcessInfo.processInfo.lowPowerModeEnabled) {
         int v = self.savedLpm;
         (void)sysctlbyname("kern.tb321fu.lpm", NULL, NULL, &v, sizeof(v));
-        self.savedLpm = 0;
     }
+    self.savedLpm = 0;
     writeState(false, self.manualOn);
     os_log(self.log, "GameMode OFF");
     notify_post("org.tb321fu.gamemode.changed");
