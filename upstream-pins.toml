@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Exact live-verified upstream git repositories and commit SHAs for TB321FU macOS 27.3 (26C5035r, Wave 6).
 # Verify local checkouts:  python3 scripts/sync-tb321fu-deps.py --check
-# Clone & checkout all:    python3 scripts/sync-tb321fu-deps.py --sync
+# Clone required repos:    python3 scripts/sync-tb321fu-deps.py --sync
+# Add --include-optional for mesa-compiler and metal2adreno.
 
 schema_version = 1
 target_os = "macos-27.3-26C5035r"

@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -197,6 +200,15 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
             self.assertEqual(s16["new_last_4k"] + 1, s17["first_4k"])
             self.assertLessEqual(s16["safe_f2fs_shrink_bytes"] + 16 * 1024 * 1024, s16["new_bytes"])
 
+    def test_missing_metal2adreno_does_not_promise_automatic_setup(self) -> None:
+        sync = load_script_module("sync_deps", "scripts/sync-tb321fu-deps.py")
+        pins = tomllib.loads(sync.PINS_FILE.read_text(encoding="utf-8"))
+        m2a = next(r for r in pins["repo"] if r["name"] == "metal2adreno")
+        with tempfile.TemporaryDirectory() as workspace:
+            ok, rows = sync.check_workspace(Path(workspace), {"repo": [m2a]})
+        self.assertTrue(ok)
+        self.assertEqual(rows[0]["actual"], "(no HEAD)")
+
     def test_upstream_pins_and_zero_pii_hygiene(self) -> None:
         pins = tomllib.loads((REPO / "upstream-pins.toml").read_text(encoding="utf-8"))
         repos = pins.get("repo", [])
@@ -240,6 +252,82 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
                 if p.resolve() == Path(__file__).resolve():
                     continue
                 self.assertNotIn(tok, txt, f"Forbidden PII/path token {tok!r} found in {p.relative_to(REPO)}")
+
+    def test_sync_initializes_basetools_brotli_offline(self) -> None:
+        smod = load_script_module("sync_deps", "scripts/sync-tb321fu-deps.py")
+        needed = "BaseTools/Source/C/BrotliCompress/brotli"
+        unneeded = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"
+        header = "c/common/constants.h"
+        git_env = {
+            "GIT_ALLOW_PROTOCOL": "file",  # Local fixture only: any network URL fails
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+
+        def git(repo: Path, *args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+        with tempfile.TemporaryDirectory(prefix="tb321fu-sync-test-") as td, mock.patch.dict(os.environ, git_env):
+            tmp = Path(td)
+            brotli, basecore, uefi = tmp / "brotli", tmp / "basecore", tmp / "uefi"
+            for repo in (brotli, basecore, uefi):
+                git(tmp, "init", "-q", str(repo))
+
+            (brotli / header).parent.mkdir(parents=True)
+            (brotli / header).write_text("v1", encoding="utf-8")
+            git(brotli, "add", ".")
+            git(brotli, "commit", "-qm", "v1")
+            for rel in (needed, unneeded):
+                git(basecore, "submodule", "--quiet", "add", str(brotli), rel)
+            git(basecore, "commit", "-qm", "v1")
+            git(uefi, "submodule", "--quiet", "add", str(basecore), "Mu_Basecore")
+            git(uefi, "commit", "-qm", "v1")
+
+            # Pin a Mu_Basecore commit newer than the uefi gitlink: brotli must follow the pin
+            (brotli / header).write_text("v2", encoding="utf-8")
+            git(brotli, "commit", "-qam", "v2")
+            git(basecore / needed, "pull", "-q")
+            git(basecore, "commit", "-qam", "v2")
+            pins = {
+                "repo": [{
+                    "name": "mu-silicium",
+                    "path": "mu-silicium",
+                    "git": str(uefi),
+                    "commit": git(uefi, "rev-parse", "HEAD"),
+                    "submodules": [{"path": "Mu_Basecore", "commit": git(basecore, "rev-parse", "HEAD")}],
+                }]
+            }
+
+            workspace = tmp / "workspace"
+            synced = workspace / "mu-silicium/Mu_Basecore"
+            smod.sync_workspace(workspace, pins)
+            self.assertTrue((synced / needed / header).is_file(), f"--sync left {needed} empty; BaseTools cannot build")
+            self.assertEqual((synced / needed / header).read_text(encoding="utf-8"), "v2")
+            self.assertFalse((synced / unneeded / header).exists(), "--sync must stay non-recursive")
+
+            # A repeated sync needs no brotli remote and keeps BaseTools build products
+            brotli.rename(tmp / "brotli-offline")
+            built = (synced / needed / header).with_suffix(".o")
+            built.write_text("built", encoding="utf-8")
+            smod.sync_workspace(workspace, pins)
+            self.assertEqual((synced / needed / header).read_text(encoding="utf-8"), "v2")
+            self.assertTrue(built.is_file())
+
+            # --check must report an empty brotli, and accept plain files (a tarball snapshot has no brotli/.git)
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
+            git(synced / needed, "checkout", "-q", "HEAD~1")
+            self.assertFalse(smod.check_workspace(workspace, pins)[0], "--check accepts a stale brotli commit")
+            smod.sync_workspace(workspace, pins)
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
+            git(synced, "submodule", "--quiet", "deinit", "-f", "--", needed)
+            self.assertFalse(smod.check_workspace(workspace, pins)[0], f"--check reports OK without {needed}")
+            (synced / needed / header).parent.mkdir(parents=True)
+            (synced / needed / header).write_text("v2", encoding="utf-8")
+            self.assertTrue(smod.check_workspace(workspace, pins)[0])
 
     def test_proprietary_manifest_and_pil_reassembly(self) -> None:
         import struct

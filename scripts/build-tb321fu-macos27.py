@@ -920,6 +920,8 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT).resolve()
 SHENG_PACKAGE = DEVICE.parent / 'refs/UniXNU-sheng/package'
 CAIHONG_ROOT = DEVICE.parent / 'refs/UniXNU-caihong'
 ATH12K_ROOT = DEVICE.parent / 'refs/Ath12kWifi'
+BT_WORK = DEVICE / '.cache/QcaBluetooth-work'
+BT_REQUIRED = (BT_WORK / 'src/qbt_tty.c', BT_WORK / 'out/linux/btqca.c', BT_WORK / 'out/linux/btqca.h')
 
 # Auto-stage QcomIris-work, QcaBluetooth-work, and Ath12kWifi objects on fresh checkouts
 _prep_deps = DEVICE / 'scripts/prepare-tb321fu-kernel-deps.py'
@@ -927,7 +929,7 @@ if not _prep_deps.is_file():
     _prep_deps = Path(__file__).resolve().with_name('prepare-tb321fu-kernel-deps.py')
 if _prep_deps.is_file() and (
     not (DEVICE / '.cache/QcomIris-work/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c').is_file()
-    or not (DEVICE / '.cache/QcaBluetooth-work/out/linux/btqca.c').is_file()
+    or not all(p.is_file() for p in BT_REQUIRED)
     or len(list((DEVICE / '.cache/tb321fu-ath12k-build/objects').glob('*.o'))) <= 10
 ):
     subprocess.run([sys.executable, str(_prep_deps)], env={**CLEAN_ENV, 'UNIXNU_DEVICE': str(DEVICE)}, check=True)
@@ -1357,10 +1359,9 @@ print(f'PASS: Wi-Fi: {len(wifi_objects)} objects ({len(ath12k_objs)} ath12k + 4 
 # ---------------------------------------------------------------------------
 # 9. Track D2: Bluetooth (QcaBluetooth WCN7850 + /dev/cu.BLTH + HCI VSC Shim)
 # ---------------------------------------------------------------------------
-BT_WORK = DEVICE / '.cache/QcaBluetooth-work'
 BT_OUT = ROOT / 'build/tb321fu-bt'
 BT_OUT.mkdir(parents=True, exist_ok=True)
-require((BT_WORK / 'src/qbt_tty.c').is_file() and (BT_WORK / 'out/linux/btqca.c').is_file(),
+require(all(p.is_file() for p in BT_REQUIRED),
         f'missing staged QcaBluetooth-work at {BT_WORK}')
 # Ensure QBT_CHUNK >= 2064 (full-MTU A2DP ACL + GATT MTU=512 frames matching ErhaiBtHciShim::kTxBufBytes).
 for _bt_f, _old, _new in (

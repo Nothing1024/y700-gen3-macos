@@ -90,7 +90,7 @@ def check_workspace(workspace: Path, pins_data: dict) -> tuple[bool, list[dict]]
                 "name": entry["name"],
                 "path": entry["path"],
                 "expected": entry["commit"],
-                "actual": cur or "(auto-bootstrapped on demand)",
+                "actual": cur or "(no HEAD)",
                 "ok": ok,
             })
             if not ok:
@@ -113,6 +113,23 @@ def check_workspace(workspace: Path, pins_data: dict) -> tuple[bool, list[dict]]
                 "actual": sub_cur,
                 "ok": sub_ok,
             })
+            if sub["path"] == "Mu_Basecore":
+                # Look for the source BaseTools includes, not .git: a tarball snapshot has no nested .git
+                brotli = "Mu_Basecore/BaseTools/Source/C/BrotliCompress/brotli"
+                brotli_ok = (dest / brotli / "c/common/constants.h").is_file()
+                expected, actual = "present", "present" if brotli_ok else None
+                if brotli_ok and sub_cur == sub["commit"] and (dest / brotli / ".git").exists():
+                    # Real checkouts only: brotli must match the commit recorded in Mu_Basecore
+                    expected = subprocess.check_output(["git", "-C", str(sub_dir), "rev-parse", "HEAD:BaseTools/Source/C/BrotliCompress/brotli"], text=True).strip()
+                    brotli_ok, actual = commit_matches(dest / brotli, expected)
+                if not brotli_ok:
+                    all_ok = False
+                sub_results.append({
+                    "path": brotli,
+                    "expected": expected,
+                    "actual": actual,
+                    "ok": brotli_ok,
+                })
         rows.append({
             "name": entry["name"],
             "path": entry["path"],
@@ -141,6 +158,9 @@ def sync_workspace(workspace: Path, pins_data: dict, include_optional: bool = Fa
                 elif not sub_ok:
                     subprocess.run(["git", "-C", str(sub_dir), "fetch", "origin", sub["commit"]], check=False)
                     subprocess.run(["git", "-C", str(sub_dir), "checkout", sub["commit"]], check=True)
+                if sub["path"] == "Mu_Basecore":
+                    # BaseTools does not build without this nested submodule; it needs no other
+                    subprocess.run(["git", "-C", str(sub_dir), "submodule", "update", "--init", "--", "BaseTools/Source/C/BrotliCompress/brotli"], check=True)
         print(f"[OK] {entry['name']} @ {entry['commit'][:12]} ({dest})")
 
     # Overlay shipped TB321FU UEFI board package into mu-silicium
