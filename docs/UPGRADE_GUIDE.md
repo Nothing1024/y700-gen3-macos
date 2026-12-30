@@ -85,6 +85,8 @@ bash scripts/boot-tb321fu-macos.sh \
 
 ```bash
 SERIAL="<DEVICE_SERIAL>"
+# 预检和写入都用本次升级前记录的活动槽后缀（_a 或 _b）。槽位不符时请暂停升级，切勿改填当前值。
+EXPECTED_SLOT="<RECORDED_SLOT>"
 ROOT_IMG="../refs/UniXNU/out/tb321fu/macos-27.3-26C5035r/tb321fu_macos/userdata/userdata-root.img"
 
 # 读取当前 sda17 精确 512B 扇区参数（适配 32 GiB 与 150 GiB）
@@ -95,6 +97,7 @@ SIZE512=$(adb -s "$SERIAL" shell "su -c 'cat /sys/class/block/sda17/size'" | tr 
 python3 scripts/stream-tb321fu-sda17-root.py \
   --serial "$SERIAL" \
   --image "$ROOT_IMG" \
+  --expected-slot "$EXPECTED_SLOT" \
   --expected-start-512 "$START512" \
   --expected-size-512 "$SIZE512" \
   --preserve-data \
@@ -104,6 +107,7 @@ python3 scripts/stream-tb321fu-sda17-root.py \
 python3 scripts/stream-tb321fu-sda17-root.py \
   --serial "$SERIAL" \
   --image "$ROOT_IMG" \
+  --expected-slot "$EXPECTED_SLOT" \
   --expected-start-512 "$START512" \
   --expected-size-512 "$SIZE512" \
   --preserve-data
