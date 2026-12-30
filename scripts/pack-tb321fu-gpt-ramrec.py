@@ -13,8 +13,8 @@ Why this tool exists:
   recovery `sepolicy` in pure Python (`permissive recovery`, zero Docker / zero `magiskpolicy`), and
   emits pure-RAM `fastboot -s <SERIAL> boot` images:
     - `ramrec_check.img`          : Zero-write dry run (verifies `/data` unmounted + disk geometry + live `before` GPT)
-    - `ramrec_apply_bl.img`       : Atomic write (backup GPT + readback -> primary GPT + readback -> 2048B misc BCB clear -> reboot bootloader)
-    - `ramrec_rollback_clear.img` : Atomic rollback to `before` GPT + 2048B misc BCB clear
+    - `ramrec_apply_bl.img`       : Sequential write (backup GPT + readback -> primary GPT + readback -> 2048B misc BCB clear -> reboot bootloader)
+    - `ramrec_rollback_clear.img` : Restore `before` GPT only if both live tables match `after`, then clear 2048B misc BCB
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
 TOOL_SRC_DIR = REPO / "tools/tb321fu-gpt-ramrec"
 
-VALID_MODES = ("check", "apply", "apply_bl", "rollback", "rollback_clear", "diag")
+VALID_MODES = ("check", "apply", "apply_bl", "rollback", "rollback_clear")
 LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
 SELINUX_MAGIC = 0xF97CFF8C
 

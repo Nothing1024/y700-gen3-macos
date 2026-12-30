@@ -130,9 +130,12 @@ macOS 27.3 运行在独立分区 `LUN0 /dev/block/sda17`（分区名 `unixnu`）
 > **动分区表 / 缩容 F2FS 前必读三条真机血泪红线（详见 [LESSONS_LEARNED.md](LESSONS_LEARNED.md)）**：
 > 1. **先备份全部 Android 个人数据**：恢复 GPT 无法撤销已执行的 F2FS 块搬迁。
 > 2. **缩容前务必先清理 `/data/apex/decompressed/*.decompressed.apex`**：真机 kmsg 根因诊断证实，Linux 6.1 在 `dm-default-key` 加密 F2FS 上执行在线 `F2FS_IOC_RESIZE_FS` 时，可能损坏处于 loop 挂载状态的已解压 APEX 缓存块，触发 `dm-verity` 硬重启循环并进入原厂 Recovery RescueParty 清盘。缩容前删除该一次性缓存（开机会自动从 `/system/apex/*.capex` 无损重建）可有效规避。
-> 3. **严禁在 `f2fs-shrink` 与 GPT 写入之间重启进入 Android**：Android `fs_mgr` 的 `resize` 标志会在开机瞬间将 F2FS 撑回旧分区大小。正确原子顺序必须是：清理 APEX 解压缓存 → F2FS 缩容至严格小于新 `sda16` 上限（留 ≥ 16 MiB 余量）→ **立刻 `adb -s <SERIAL> reboot bootloader`** → 原子写入主备 GPT 并回读校验 → 重启进原厂 Android 验收完整开机零报错，确认正常后再动 `sda17`。
+> 3. **严禁在 `f2fs-shrink` 与 GPT 写入之间重启进入 Android**：Android `fs_mgr` 的 `resize` 标志会在开机瞬间将 F2FS 撑回旧分区大小。正确操作顺序是：清理 APEX 解压缓存 → F2FS 缩容至严格小于新 `sda16` 上限（留 ≥ 16 MiB 余量）→ **立刻 `adb -s <SERIAL> reboot bootloader`** → 先写入并回读校验备份 GPT，再写入并回读校验主 GPT → 重启进原厂 Android 验收完整开机零报错，确认正常后再动 `sda17`。
 
-可使用本仓库内置的只读分区规划工具与**纯内存（零刷盘）离线 GPT 原子切换镜像构建器**完成安全切分（无需 Docker、无需 `magiskpolicy`，自动拦截 `/data` 已挂载状态并强制主备 GPT 双向字节回读校验 + 安全清零 `misc` 前 2048 B）：
+可使用本仓库的只读分区规划工具和离线 GPT 镜像构建器。镜像从内存启动，但 `apply_bl` 和 `rollback_clear` 会写入存储设备。只有 `check` 用于只读自检。构建过程无需 Docker 或 `magiskpolicy`。
+
+> **回滚条件**：`ramrec_rollback_clear.img` 要求当前主、备 GPT 分别与计划中的两份 `after` 完全一致。写入中断时，主、备 GPT 可能处于不同状态。这时回滚检查会在写入前退出。请停止操作，保留原始备份和计划，先核实两份 GPT 的实际状态。
+> 只有确认需要恢复原分区表且两份 GPT 都与本次计划的 `after` 匹配时，才可在 Bootloader Fastboot 下运行 `fastboot -s "$SERIAL" boot "$BACKUP_DIR/sda17-32g-plan/ramrec_out/ramrec_rollback_clear.img"`。恢复分区表不会恢复文件系统或用户数据。
 
 ```bash
 # 1. 离线计算 32 GiB（或 --gib 150）的精确 LBA 边界、f2fs-shrink 安全目标字节数与带 CRC32 校验的主备新 GPT
@@ -154,7 +157,7 @@ fastboot -s "$SERIAL" boot "$BACKUP_DIR/sda17-32g-plan/ramrec_out/ramrec_check.i
 
 # 4. 回到原厂 Android：编译/推送 ../refs/UniXNU/scripts/dual_sys/f2fs-shrink.c，
 #    先清理已解压 APEX 缓存，再按 sda17-gpt-plan.json 中的 safe_f2fs_shrink_bytes 缩容后**立刻**进 Bootloader（严禁中途重启进 Android！）
-#    随后用 ramrec_apply_bl.img 纯内存原子写入备/主 GPT（若失败随时可 fastboot -s "$SERIAL" boot .../ramrec_rollback_clear.img 回滚）：
+#    随后启动 ramrec_apply_bl.img，先写入并回读校验备份 GPT，再写入并回读校验主 GPT。
 fastboot -s "$SERIAL" boot "$BACKUP_DIR/sda17-32g-plan/ramrec_out/ramrec_apply_bl.img"
 fastboot -s "$SERIAL" reboot
 ```
