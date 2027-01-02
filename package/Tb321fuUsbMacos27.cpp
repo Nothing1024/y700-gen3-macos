@@ -78,6 +78,7 @@ struct Page {
 Page gGcc, gDwc3, gQscratch, gSmmuGr0, gSmmuGr1, gSmmuCb4;
 IOBufferMemoryDescriptor *gL1Table = nullptr;
 uint64_t gL1TablePa = 0;
+uint32_t gEventServed = 0;  // the driver has acknowledged a USB event since the last interrupt
 
 void setStage(int32_t st) {
     __atomic_store_n(&tb321fu_usb27_stage, st, __ATOMIC_RELEASE);
@@ -208,11 +209,14 @@ class Tb321fuUsbNub27 : public IOService {
     void *refcon = nullptr;
     bool enabled = false;
     bool lineAttached = false;
+    uint32_t unserved = 0;  // interrupts since boot that led to no such event
 
     static void primaryIrq(void *ctx) {
         auto *self = static_cast<Tb321fuUsbNub27 *>(ctx);
-        const uint32_t n = __atomic_add_fetch(&tb321fu_usb27_irqs, 1u, __ATOMIC_RELAXED);
-        if (!self || n > 2000000u) {
+        __atomic_add_fetch(&tb321fu_usb27_irqs, 1u, __ATOMIC_RELAXED);
+        // Storm guard: an interrupt that led to real work does not count towards the limit.
+        if (self && !__atomic_exchange_n(&gEventServed, 0u, __ATOMIC_RELAXED)) ++self->unserved;
+        if (!self || self->unserved > 2000000u) {
             armcpu_spi_mask(kUsbIntId, true);
             return;
         }
@@ -307,6 +311,12 @@ public:
         *reinterpret_cast<IOMemoryMap **>(self + 0x448) = map;
         *reinterpret_cast<uint64_t *>(self + 0x450) = map->getVirtualAddress();
         return AppleUSBXDCI::start(provider);
+    }
+
+    // Every register write of the driver. It acknowledges each event it takes with a write to GEVNTCOUNT(0).
+    void XDCI_WRITE(uint32_t off, uint32_t val) override {
+        if (off == 0x40cu && val) __atomic_store_n(&gEventServed, 1u, __ATOMIC_RELAXED);
+        AppleUSBXDCI::XDCI_WRITE(off, val);
     }
 
     bool XDCI_KEEP_CONFIGURATIONS() override { return false; }

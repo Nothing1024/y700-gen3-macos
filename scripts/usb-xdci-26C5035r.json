@@ -1984,9 +1984,9 @@
    "parameters": ""
   },
   "359": {
-   "name": "opaque359_117508",
+   "name": "opaque359_224863",
    "returns": "void",
-   "parameters": ""
+   "parameters": "uint32_t,uint32_t"
   },
   "360": {
    "name": "opaque360_127048",
@@ -2112,6 +2112,7 @@
  "macros": {
   "283": "XDCI_KEEP_CONFIGURATIONS",
   "331": "XDCI_DESIRED_POWER",
+  "359": "XDCI_WRITE",
   "371": "XDCI_TRANSPORT_ACTIVE",
   "372": "XDCI_POWER_ON",
   "373": "XDCI_POWER_OFF",
