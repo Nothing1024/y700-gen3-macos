@@ -14,6 +14,8 @@ zzyf-sheng-amp.patch
 zzyd-sheng-audio-addon-mount.patch
 tb321fu-macos27-core.patch
 vmwait-dyld-pager-source-release.patch
+dyld-pager-interrupted-peek.patch
+tb321fu-shared-region-pager-interrupted-peek.patch
 sheng-wifi-association-event.patch
 tb321fu-macos27-gate2-fixes.patch
 opd2404-ktrace-bg-policy.patch

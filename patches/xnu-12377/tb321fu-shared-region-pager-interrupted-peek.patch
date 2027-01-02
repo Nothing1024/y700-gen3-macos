@@ -1,0 +1,38 @@
+A signal during the read of an earlier part of a 16 KiB slide page no longer turns into SIGBUS.
+
+On a 4 KiB kernel the shared region pager reads the earlier parts of a slide page with shared_region_pager_peek.
+vm_fault_page returns VM_FAULT_INTERRUPTED there when the thread has a signal pending, and VM_FAULT_BUSY for a caller
+that must not wait. The peek reported both as errors of the page. It now returns MACH_SEND_INTERRUPTED and
+KERN_ALREADY_WAITING, and the request ends with that result without counting a slide error: the fault is taken again, or
+the prefetch skips the page. Errors of the file and bad signatures are reported as before.
+
+Temporary: the code is from native-4k-shared-region-slide.patch in UniXNU. Once the pinned UniXNU has the fix there, this
+patch no longer applies: remove it and its line in series.
+Not run on hardware.
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -513,7 +513,11 @@
+ 		if (vm_page_wait(fault_info->interruptible)) {
+ 			goto retry;
+ 		}
+-		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+@@ -939,6 +943,11 @@
+ 					top_page = VM_PAGE_NULL;
+ 				}
+ 				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					/* Not a slide error: the source page is already released and the fault is taken again. */
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					if (panic_on_dyld_issue) {
+ 						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
