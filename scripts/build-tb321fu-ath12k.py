@@ -258,9 +258,17 @@ int nw_cfg80211_set_power(int enabled) {
   if (enabled) radio_enabled = result == 0;
   rtnl_unlock(); return result;
 }"""
-    assert ctrl_src.count(old_scan_band) == 1 and ctrl_src.count(old_begin_power) == 1
+    # nl80211's scan dump, which snapshot_build() replaces, drops networks not heard for 30 s. Nothing else
+    # here does, and past 256 networks heard since start the dump fails: the supplicant cannot join any more.
+    old_dump = """    if (!ies || !entry->pub.channel) continue;
+    if (count == 256"""
+    new_dump = """    if (!ies || !entry->pub.channel) continue;
+    if (!atomic_read(&entry->hold) && time_after(jiffies, entry->ts + 30 * HZ)) continue;
+    if (count == 256"""
+    assert ctrl_src.count(old_scan_band) == 1 and ctrl_src.count(old_begin_power) == 1 and ctrl_src.count(old_dump) == 1
     board_ctrl = patched_dir / ctrl_path.name
-    board_ctrl.write_text(ctrl_src.replace(old_scan_band, new_scan_band, 1).replace(old_begin_power, new_begin_power, 1))
+    board_ctrl.write_text(ctrl_src.replace(old_scan_band, new_scan_band, 1).replace(old_begin_power, new_begin_power, 1)
+                          .replace(old_dump, new_dump, 1))
 
     wifi_c_path = Path("src/nw_wifi.c")
     wifi_c_src = (MODULE / wifi_c_path).read_text()
