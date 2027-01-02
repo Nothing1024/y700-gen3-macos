@@ -156,7 +156,8 @@ def main() -> None:
 
     build_absentd(force=args.force)
     build_diagd(force=args.force)
-    build_audio_hal(force=args.force)
+    # The HAL and the kernel share ShengAudioAbi.h. A cached HAL can target another pin.
+    build_audio_hal(force=True)
     stage_optional_firmwares()
 
 

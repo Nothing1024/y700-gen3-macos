@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import secrets
 import shutil
 import struct
@@ -536,6 +537,9 @@ def main() -> None:
         clean_env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
         clean_env["UNIXNU_DEVICE"] = str(DEVICE)
         subprocess.run([sys.executable, str(stage_helper)], env=clean_env, check=True)
+    elif stage_helper.is_file():
+        # Refresh the paired HAL without restaging unrelated firmware on a warm build.
+        runpy.run_path(str(stage_helper))["build_audio_hal"](force=True)
 
     required = [
         FD_PATH,
