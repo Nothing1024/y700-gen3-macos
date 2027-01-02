@@ -39,7 +39,7 @@ STUBS = r"""
 
 using IOPMAssertionID = int;
 enum { NO = 0, YES = 1, kIOPMNullAssertionID = 0, kIOReturnSuccess = 0 };
-struct { bool active, manualOn, asleep; int savedLpm, highGpuStreak, pmAssertion; } self;
+struct { bool active, manualOn, asleep, savedOsLpm; int savedLpm, highGpuStreak, pmAssertion; } self;
 struct { struct { bool lowPowerModeEnabled; } processInfo; } NSProcessInfo;
 int board, gLastLpm, claims, releases;
 bool frontmostAppIsFullscreen() { return true; }
@@ -106,6 +106,13 @@ int main() {
             check(!self.savedLpm && releases == 1, "exit must discard saved LPM and release once");
         }
     }
+
+    start(false);
+    board = 1;  // Set by hand: the OS never reports Low Power Mode.
+    manualOn();
+    check(self.active && !board, "game must clear a hand-set LPM on entry");
+    manualOff();
+    check(board && !self.savedLpm, "exit must restore a hand-set LPM");
     return failures != 0;
 }
 """

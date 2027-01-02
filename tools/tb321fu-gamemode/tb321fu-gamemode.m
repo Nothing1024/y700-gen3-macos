@@ -78,6 +78,7 @@ static void writeState(bool active, bool manual) {
 @property (assign) BOOL manualOn;
 @property (assign) BOOL asleep;
 @property (assign) int savedLpm;
+@property (assign) BOOL savedOsLpm;
 @property (assign) int highGpuStreak;
 @property (assign) IOPMAssertionID pmAssertion;
 @property (strong) NSTimer *checkTimer;
@@ -94,6 +95,7 @@ static void writeState(bool active, bool manual) {
     size_t sz = sizeof(lpm);
     if (sysctlbyname("kern.tb321fu.lpm", &lpm, &sz, NULL, 0) == 0) {
         self.savedLpm = lpm;
+        self.savedOsLpm = NSProcessInfo.processInfo.lowPowerModeEnabled;
         if (lpm != 0) {
             int zero = 0;
             (void)sysctlbyname("kern.tb321fu.lpm", NULL, NULL, &zero, sizeof(zero));
@@ -121,7 +123,8 @@ static void writeState(bool active, bool manual) {
         self.pmAssertion = kIOPMNullAssertionID;
     }
     // thermald may already have mirrored a switch out of Low Power Mode.
-    if (self.savedLpm != 0 && NSProcessInfo.processInfo.lowPowerModeEnabled) {
+    // A limit found while that mode was off was set by hand: put it back.
+    if (self.savedLpm != 0 && (!self.savedOsLpm || NSProcessInfo.processInfo.lowPowerModeEnabled)) {
         int v = self.savedLpm;
         (void)sysctlbyname("kern.tb321fu.lpm", NULL, NULL, &v, sizeof(v));
     }
