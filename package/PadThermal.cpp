@@ -31,6 +31,8 @@ struct Window {
 };
 
 Window gTm[PAD_THERMAL_CONTROLLERS];
+uint32_t gHwMaxMask;
+uint64_t gSweepAbs;
 volatile uint32_t gValidMask[PAD_THERMAL_CONTROLLERS];
 volatile uint32_t gOver[PAD_THERMAL_CONTROLLERS];
 volatile uint32_t gStarted = 0;
@@ -139,6 +141,7 @@ extern "C" void tb321fu_thermal_sample(void)
     if (__atomic_load_n(&tb321fu_thermal_stage, __ATOMIC_ACQUIRE) < 1u) return;
     if (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQUIRE)) return;
 
+    uint32_t hwMaxMask = 0;
     int32_t groupMax[PAD_THERMAL_GROUPS];
     for (unsigned g = 0; g < PAD_THERMAL_GROUPS; ++g) groupMax[g] = PAD_THERMAL_NONE;
 
@@ -158,7 +161,12 @@ extern "C" void tb321fu_thermal_sample(void)
             if (pad_thermal_pick(status, reads, &mc) && mc >= -40000 && mc <= 150000) {
                 validBits |= 1u << s;
                 const unsigned g = pad_thermal_group_of[c][s];
-                if (groupMax[g] == PAD_THERMAL_NONE || mc > groupMax[g]) groupMax[g] = mc;
+                if (groupMax[g] == PAD_THERMAL_NONE || mc > groupMax[g]) {
+                    groupMax[g] = mc;
+                    hwMaxMask &= ~(1u << g);
+                }
+                // A tied maximum is confirmed if any channel at that value had VALID.
+                if (mc == groupMax[g] && (last & PAD_THERMAL_STATUS_VALID)) hwMaxMask |= 1u << g;
                 const uint32_t flags = (last >> PAD_THERMAL_STATUS_FLAGS_SHIFT) & PAD_THERMAL_STATUS_FLAGS_MASK;
                 if (flags & 4u) upper |= 1u << s;
                 if (flags & 0x18u) critical |= 1u << s;
@@ -211,9 +219,32 @@ extern "C" void tb321fu_thermal_sample(void)
         }
     }
 
+    __atomic_store_n(&gHwMaxMask, hwMaxMask, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSweepAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     __atomic_add_fetch(&tb321fu_thermal_samples, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&tb321fu_thermal_stage, 2u, __ATOMIC_RELEASE);
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+}
+
+// Passive read of a completed sweep. Array indices and mask bits follow PAD_TG_*.
+extern "C" int tb321fu_tsens_json(char *out, size_t room)
+{
+    const uint32_t n = __atomic_load_n(&tb321fu_thermal_samples, __ATOMIC_ACQUIRE);
+    if (!n || __atomic_load_n(&gBusy, __ATOMIC_ACQUIRE)) return 0;
+    int32_t mc[PAD_THERMAL_GROUPS];
+    for (unsigned g = 0; g < PAD_THERMAL_GROUPS; ++g)
+        mc[g] = __atomic_load_n(&tb321fu_thermal_now[g], __ATOMIC_RELAXED);
+    const uint32_t mask = __atomic_load_n(&gHwMaxMask, __ATOMIC_RELAXED);
+    const uint64_t at = __atomic_load_n(&gSweepAbs, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&gBusy, __ATOMIC_RELAXED) ||
+        n != __atomic_load_n(&tb321fu_thermal_samples, __ATOMIC_RELAXED)) return 0;
+
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+    return snprintf(out, room,
+        ",\"tsens\":{\"n\":%u,\"age_ms\":%llu,\"hw_max_mask\":%u,\"now_mc\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
+        n, ns / 1000000ULL, mask, mc[0], mc[1], mc[2], mc[3], mc[4], mc[5], mc[6], mc[7]);
 }
 
 extern "C" void tb321fu_thermal_start(void)
