@@ -145,6 +145,8 @@ def extract_boot_kernel(img_path: Path, label: str) -> bytes:
     if hdr_ver != 4 or ksize == 0 or rsize != 0:
         raise SystemExit(f"{label}: expected GKI v4 kernel-only boot image, got ver={hdr_ver} k={ksize} r={rsize}")
     kernel = data[4096 : 4096 + ksize]
+    if len(kernel) != ksize:
+        raise SystemExit(f"{label}: truncated boot image, kernel_size={ksize} but only {len(kernel)} bytes present: {img_path}")
     if kernel[56:60] != b"ARM\x64":
         raise SystemExit(f"{label}: missing ARM64 magic in kernel")
     return kernel

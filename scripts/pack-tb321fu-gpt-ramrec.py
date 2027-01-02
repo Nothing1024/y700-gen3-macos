@@ -473,6 +473,8 @@ def build_ramrec_images(
     boot_ksize = struct.unpack_from("<I", boot_bytes, 8)[0]
     if boot_ksize < 0x100000:
         raise SystemExit(f"{boot_img}: kernel_size={boot_ksize} (make sure this is boot_<slot>.img, not recovery_<slot>.img)")
+    if len(boot_bytes) < 4096 + boot_ksize:
+        raise SystemExit(f"{boot_img}: truncated boot image, header + kernel need {4096 + boot_ksize} bytes, file has {len(boot_bytes)}")
 
     rec_bytes = recovery_img.read_bytes()
     if rec_bytes[:8] != b"ANDROID!" or struct.unpack_from("<I", rec_bytes, 40)[0] != 4:

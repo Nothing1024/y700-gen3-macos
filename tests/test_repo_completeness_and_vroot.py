@@ -438,6 +438,33 @@ class RepoCompletenessAndVrootTests(unittest.TestCase):
         self.assertLess(apply_sh.index("WRITING_BACKUP_GPT(after)"), apply_sh.index("WRITING_PRIMARY_GPT(after)"))
         self.assertIn("bs=2048 count=1", apply_sh)
 
+    def test_gpt_ramrec_refuses_truncated_stock_boot(self) -> None:
+        import struct
+        from unittest import mock
+
+        rmod = load_script_module("pack_ramrec", "scripts/pack-tb321fu-gpt-ramrec.py")
+        ksize = 0x100000 + 1  # just above the packer's minimum, not page aligned
+        hdr = bytearray(4096)
+        struct.pack_into("<8sI", hdr, 0, b"ANDROID!", ksize)
+        struct.pack_into("<I", hdr, 40, 4)
+        image = bytes(hdr) + b"\x00" * ksize
+
+        with (
+            tempfile.TemporaryDirectory(prefix="tb321fu-ramrec-test-") as td,
+            mock.patch.object(rmod, "find_lz4", return_value="lz4"),
+            mock.patch.object(rmod, "load_plan_metadata", return_value=({}, {})),
+        ):
+            boot, recovery = Path(td) / "boot_b.img", Path(td) / "recovery_b.img"
+            recovery.write_bytes(b"not a boot image")  # stops a complete boot image at the next check
+            for data, expected in (
+                (image, "recovery_b.img: expected Android Boot Image v4"),
+                (image + b"\x00" * 4096, "recovery_b.img: expected Android Boot Image v4"),
+                (image[:-1], "boot_b.img: truncated"),
+            ):
+                with self.subTest(size=len(data)), self.assertRaisesRegex(SystemExit, expected):
+                    boot.write_bytes(data)
+                    rmod.build_ramrec_images(Path(td), boot, recovery, Path(td) / "out")
+
 
 if __name__ == "__main__":
     unittest.main()

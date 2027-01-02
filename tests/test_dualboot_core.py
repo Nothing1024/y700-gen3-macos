@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import struct
@@ -15,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DUALBOOT_DIR = ROOT / "tools" / "tb321fu-dualboot"
+PACKER_PATH = ROOT / "scripts" / "pack-tb321fu-dualboot.py"
 
 
 def build_fake_fdt(bootargs: bytes, initrd_start: int, initrd_end: int) -> bytes:
@@ -297,6 +299,29 @@ int main(int argc, char **argv) {
                 text=True,
             )
             self.assertIn("PASS_DUALBOOT_CORE_ASAN_UBSAN", out)
+
+
+class DualBootPackerTests(unittest.TestCase):
+    def test_refuses_truncated_boot_image(self) -> None:
+        spec = importlib.util.spec_from_file_location("pack_dualboot", PACKER_PATH)
+        assert spec and spec.loader
+        pack = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pack)
+
+        kernel = bytearray(8192)
+        kernel[56:60] = b"ARM\x64"
+        hdr = bytearray(4096)
+        struct.pack_into("<8sII", hdr, 0, b"ANDROID!", len(kernel), 0)
+        struct.pack_into("<I", hdr, 40, 4)
+        image = bytes(hdr + kernel)
+
+        with tempfile.TemporaryDirectory(prefix="test-dualboot-pack-") as td:
+            path = Path(td) / "boot_b.img"
+            path.write_bytes(image + b"\x00" * 4096)  # partition dumps are padded past the kernel
+            self.assertEqual(pack.extract_boot_kernel(path, "stock-boot"), kernel)
+            path.write_bytes(image[:-1])
+            with self.assertRaisesRegex(SystemExit, "stock-boot: truncated"):
+                pack.extract_boot_kernel(path, "stock-boot")
 
 
 if __name__ == "__main__":
