@@ -629,6 +629,7 @@ new_fence_cb = '''    static void fenceWakeFired(OSObject *owner,IOInterruptEven
         if(vb)d->vsyncPllAnchor=vb;
         if(d->latchRequest) {
             __atomic_add_fetch(&gTbDpuIrqHits,1u,__ATOMIC_RELAXED);
+            d->latchCoarseWake=false; // a hardware vblank is not a coarse-timer overshoot: keep the PLL anchor
             d->latchTick();
             if(!d->latchRequest && d->latchTimer)d->latchTimer->cancelTimeout();
         }
