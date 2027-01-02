@@ -249,6 +249,14 @@ static void syncTrackpadDefaults(void) {
         int arg = 0;
         if (sscanf(buf, "%u %u %d", &seq, &act, &arg) != 3 || seq == 0 || act == 0) break;
         if (gLog) os_log(gLog, "touch action seq=%u act=%u arg=%d", seq, act, arg);
+        if (act == TB_ACT_MODE_DIRECT || act == TB_ACT_MODE_TRACKPAD) {
+            // A manual switch can supersede a queued HUD. Keep the queued mode if the read fails.
+            int mode = 0;
+            size_t len = sizeof(mode);
+            if (sysctlbyname("kern.tb321fu.touch_mode", &mode, &len, NULL, 0) == 0 && len == sizeof(mode)) {
+                act = mode ? TB_ACT_MODE_TRACKPAD : TB_ACT_MODE_DIRECT;
+            }
+        }
         [self dispatchAction:act arg:arg];
     }
 }

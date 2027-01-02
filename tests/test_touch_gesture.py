@@ -84,6 +84,76 @@ static void test_direct_touch_and_4f_mode_toggle() {
     assert(eng.mode == TB_TOUCH_MODE_DIRECT);
 }
 
+static constexpr TbGestureContact kGroup[] = {
+    {1, 4000, 10000}, {2, 6000, 10000}, {3, 8000, 10000}, {4, 10000, 10000}, {5, 12000, 10000}
+};
+static constexpr TbGestureContact kFresh = {6, 14000, 17000};
+
+static void test_staggered_lift(uint32_t mode) {
+    TbGestureEngine eng;
+    eng.reset(mode, 0);
+    TbGestureOutput out;
+
+    // Sampling the stationary middle pair again must not start a screen touch or pinch.
+    eng.update(kGroup, 4, kMaxX, kMaxY, 100, out);
+    eng.update(kGroup + 1, 2, kMaxX, kMaxY, 116, out);
+    eng.update(kGroup + 1, 2, kMaxX, kMaxY, 132, out);
+    assert(!out.passToScreen && !eng.screenActive);
+    assert(out.action == TB_ACT_NONE && !out.sendRel);
+    liftAll(eng, 148, out);
+    assert(out.action == (mode == TB_TOUCH_MODE_DIRECT ? TB_ACT_MODE_TRACKPAD : TB_ACT_MODE_DIRECT));
+}
+
+static void test_fresh_contact_on_mode_toggle() {
+    TbGestureEngine eng;
+    eng.reset(TB_TOUCH_MODE_DIRECT, 0);
+    TbGestureOutput out;
+
+    // ID 6 replaces ID 1 without an empty frame. The mode switch must release ID 6.
+    eng.update(kGroup, 4, kMaxX, kMaxY, 100, out);
+    eng.update(kGroup, 1, kMaxX, kMaxY, 116, out);
+    eng.update(&kFresh, 1, kMaxX, kMaxY, 132, out);
+    assert(out.passToScreen && out.filteredCount == 1 && out.filteredIds[0] == 6);
+    liftAll(eng, 148, out);
+    assert(out.action == TB_ACT_MODE_TRACKPAD);
+    assert(out.passToScreen && out.filteredCount == 0 && !eng.screenActive);
+}
+
+static void test_fresh_contact_during_5f_lift() {
+    TbGestureEngine eng;
+    eng.reset(TB_TOUCH_MODE_DIRECT, 0);
+    TbGestureOutput out;
+    const TbGestureContact pair[2] = {kGroup[0], kFresh};
+
+    // ID 1 stays down while ID 6 lands and lifts. Forward only ID 6.
+    eng.update(kGroup, 5, kMaxX, kMaxY, 100, out);
+    eng.update(pair, 2, kMaxX, kMaxY, 116, out);
+    assert(out.passToScreen && out.filteredCount == 1 && out.filteredIds[0] == 6);
+    eng.update(pair, 1, kMaxX, kMaxY, 132, out);
+    assert(out.passToScreen && out.filteredCount == 0 && !eng.screenActive);
+    liftAll(eng, 148, out);
+    assert(out.action == TB_ACT_OSK_TOGGLE);
+}
+
+static void test_manual_trackpad_switch(bool repeat) {
+    TbGestureEngine eng;
+    eng.reset(TB_TOUCH_MODE_DIRECT, 0);
+    TbGestureOutput out;
+
+    eng.update(kGroup, 2, kMaxX, kMaxY, 100, out);
+    assert(out.passToScreen && eng.screenActive);
+    eng.screenActive = false;  // NativeHidInput cancels the screen tips before setMode.
+    eng.setMode(TB_TOUCH_MODE_TRACKPAD);
+    if (repeat) eng.update(kGroup, 2, kMaxX, kMaxY, 132, out);
+    liftAll(eng, 148, out);
+    assert(!out.sendRel && out.clickPulseBtn == 0);
+
+    // A fresh two-finger tap reusing the same IDs still right-clicks.
+    eng.update(kGroup, 2, kMaxX, kMaxY, 164, out);
+    liftAll(eng, 196, out);
+    assert(out.sendRel && out.clickPulseBtn == 2);
+}
+
 static void test_direct_to_3f_cancels_screen_cleanly() {
     TbGestureEngine eng;
     eng.reset(TB_TOUCH_MODE_DIRECT, 0);
@@ -274,6 +344,12 @@ static void test_trackpad_tap_drag_scroll_inertia_pinch_and_bezel() {
 int main() {
     test_action_ring();
     test_direct_touch_and_4f_mode_toggle();
+    test_staggered_lift(TB_TOUCH_MODE_DIRECT);
+    test_staggered_lift(TB_TOUCH_MODE_TRACKPAD);
+    test_fresh_contact_on_mode_toggle();
+    test_fresh_contact_during_5f_lift();
+    test_manual_trackpad_switch(false);
+    test_manual_trackpad_switch(true);
     test_direct_to_3f_cancels_screen_cleanly();
     test_4f_pinch_and_spread();
     test_trackpad_tap_drag_scroll_inertia_pinch_and_bezel();

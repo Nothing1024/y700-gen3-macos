@@ -57,6 +57,8 @@ struct TbGestureSlot {
     bool active = false;
     bool bezelSuppressed = false;
     uint8_t id = 0;
+    bool gestureOwned = false;
+    bool directCancelled = false;
     int32_t rawX = 0, rawY = 0;
     int32_t q8X = 0, q8Y = 0;       // Q8 filtered position
     int32_t anchorX = 0, anchorY = 0;
@@ -227,6 +229,13 @@ struct TbGestureEngine {
         const uint32_t m = (newMode == TB_TOUCH_MODE_TRACKPAD) ? TB_TOUCH_MODE_TRACKPAD : TB_TOUCH_MODE_DIRECT;
         bool needBtnRelease = false;
         if (m != mode) {
+            // The mode setter cancels these Direct tips. Only new tracks may start a Trackpad tap.
+            if (m == TB_TOUCH_MODE_TRACKPAD && groupFingers && peakFingers <= 2u) {
+                for (auto &sl : slots) {
+                    if (sl.active && !sl.bezelSuppressed) sl.directCancelled = true;
+                }
+                groupFingers = peakFingers = 0;
+            }
             mode = m;
             if (tapDragging) needBtnRelease = true;
             tapDragging = false;
@@ -365,7 +374,7 @@ struct TbGestureEngine {
         bool seen[kMaxSlots] = {};
         unsigned existingActive = 0;
         for (unsigned s = 0; s < kMaxSlots; ++s) {
-            if (slots[s].active && !slots[s].bezelSuppressed) ++existingActive;
+            if (slots[s].active && !slots[s].bezelSuppressed && !slots[s].directCancelled) ++existingActive;
         }
 
         const int32_t bezelLo = (maxX * 2) / 100;   // outer 2% left bezel (~32 px)
@@ -423,9 +432,10 @@ struct TbGestureEngine {
         // Collect non-suppressed active fingers.
         int32_t fxs[kMaxSlots], fys[kMaxSlots];
         uint8_t fids[kMaxSlots];
-        unsigned n = 0;
+        unsigned n = 0, owned = 0;
         for (unsigned s = 0; s < kMaxSlots; ++s) {
-            if (!slots[s].active || slots[s].bezelSuppressed) continue;
+            if (!slots[s].active || slots[s].bezelSuppressed || slots[s].directCancelled) continue;
+            if (slots[s].gestureOwned) ++owned;
             fids[n] = slots[s].id;
             fxs[n] = slots[s].q8X >> 8;
             fys[n] = slots[s].q8Y >> 8;
@@ -435,6 +445,10 @@ struct TbGestureEngine {
             ++n;
         }
         out.filteredCount = n;
+        // A slot keeps its owner only until that contact lifts. A new ID starts unowned.
+        if (n >= 4u) {
+            for (auto &sl : slots) sl.gestureOwned = sl.active && !sl.bezelSuppressed;
+        }
 
         // Any touch-down cancels inertial coasting immediately.
         if (n > 0 && inertiaActive) {
@@ -480,8 +494,8 @@ struct TbGestureEngine {
             }
 
             if (screenActive) {
-                // Forward final 0-finger frame in Direct mode so Tb321fuTouchScreenHID emits clean tip-ups.
-                out.passToScreen = (mode == TB_TOUCH_MODE_DIRECT && !waitAllLift);
+                // Release a forwarded tip even if this lift also toggled Direct to Trackpad.
+                out.passToScreen = !waitAllLift;
                 if (waitAllLift) out.cancelScreen = true;
                 screenActive = false;
             }
@@ -511,7 +525,8 @@ struct TbGestureEngine {
         const int32_t span = gFingerSpan(fxs, fys, n);
 
         // Finger count transitions.
-        if (n != groupFingers) {
+        const bool liftingMulti = peakFingers >= 4u && n < peakFingers;
+        if (n != groupFingers || (liftingMulti && owned)) {
             if (tapDragging && n >= 2u) {
                 out.sendRel = true;
                 out.buttons = 0u;
@@ -533,12 +548,24 @@ struct TbGestureEngine {
                 }
                 return;
             }
-            // If fingers are descending from 4/5 -> fewer without firing, preserve peakFingers/groupStartMs
-            // so staggered lifting on a 4-finger or 5-finger tap still registers cleanly on final lift!
-            if (n < peakFingers && peakFingers >= 4u) {
+            // Keep the tap pending. Repeated samples of its remaining fingers are not new gestures.
+            if (liftingMulti) {
                 groupFingers = n;
                 prevCx = cx;
                 prevCy = cy;
+                if (mode == TB_TOUCH_MODE_DIRECT && n <= 2u && (n > owned || screenActive)) {
+                    // Forward only newly started tracks, including their final up.
+                    out.filteredCount = 0;
+                    for (const auto &sl : slots) {
+                        if (!sl.active || sl.bezelSuppressed || sl.gestureOwned || sl.directCancelled) continue;
+                        const unsigned i = out.filteredCount++;
+                        out.filteredIds[i] = sl.id;
+                        out.filteredXs[i] = sl.q8X >> 8;
+                        out.filteredYs[i] = sl.q8Y >> 8;
+                    }
+                    out.passToScreen = true;
+                    screenActive = out.filteredCount != 0;
+                }
                 return;
             }
             const bool prevZero = (groupFingers == 0u);
