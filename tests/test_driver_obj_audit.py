@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +69,55 @@ class DriverObjAuditTests(unittest.TestCase):
         _, _, errs = self._run_with_mock("NewDriver.o", "", "", dis)
         self.assertTrue(any("640 B > limit 512 B" in e for e in errs), errs)
 
+    def test_armcpu_audit_before_archive_replacement(self) -> None:
+        # Importing the whole builder requires a staged GPU tree.
+        script = REPO_ROOT / "scripts/build-tb321fu-adreno750.py"
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_cpu_count"]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, kernel_target=mock.Mock()):
+            root = Path(td)
+            src = root / "drivers/ArmCpu"
+            src.mkdir(parents=True)
+            for name in ("ArmCpu.cpp", "ArmCpuSleep.h"):
+                (src / name).touch()
+            obj = root / "cpu/ArmCpu.o"
+
+            def compile_cpu(frame, source, output, flags):
+                output.write_text(f"sub sp, sp, #{frame}")
+                return output
+
+            hashes = mock.Mock()
+            hashes.sha256.return_value.hexdigest.return_value = mock.ANY
+            system = mock.Mock(environ={"UNIXNU_DEVICE": str(REPO_ROOT)})
+            events = []
+            system.replace.side_effect = lambda *args: events.append("replace")
+
+            def run(cmd, *, check, **kwargs):
+                if cmd[0] == "patch":
+                    return
+                self.assertTrue(check)
+                if cmd[:2] == ["xcrun", "ar"]:
+                    self.assertEqual(cmd[-1], obj)
+                    events.append("ar")
+                    return
+                self.assertEqual(cmd, [sys.executable, REPO_ROOT / "scripts/driver_obj_audit.py", obj])
+                events.append("audit")
+                _, _, errors = self._run_with_mock(obj.name, "", "", obj.read_text())
+                if errors:
+                    raise subprocess.CalledProcessError(1, cmd)
+
+            tools = mock.Mock(run=run)
+            tools.check_output.return_value = ""  # identical exports, no optional observer
+            ns = dict(ROOT=root, WORK=root, DEVICE_DIR=REPO_ROOT, Path=Path, os=system, sys=sys,
+                      hashlib=hashes, shutil=mock.Mock(), subprocess=tools, compile_from_record=compile_cpu)
+            exec(compile(tree, script.name, "exec"), ns)
+            with self.assertRaises(subprocess.CalledProcessError):
+                ns["build_cpu_count"](640)
+            self.assertEqual(events, ["audit"])
+            events.clear()
+            ns["build_cpu_count"](512)
+            self.assertEqual(events, ["audit", "ar", "replace"])
+
     def test_blocks_unauthorized_chkstk_darwin(self) -> None:
         dis = """
 0000000000000000 <_hugeFrame>:
@@ -93,6 +144,40 @@ class DriverObjAuditTests(unittest.TestCase):
         nm_m = "                 (undefined) weak external l__ZN9IOService5startEPS_.ptrauth\n"
         _, _, errs = self._run_with_mock("NewDriver.o", "", nm_m, "")
         self.assertTrue(any("forbidden weak external" in e for e in errs), errs)
+
+    def test_split_stack_frame_is_reported_once_without_changing_gate(self) -> None:
+        dis = """
+0000000000000000 <_split>:
+   0: d503237f pacibsp
+   4: a9ba57f6 stp x22, x21, [sp, #-0x60]!
+   8: a9057bfd stp x29, x30, [sp, #0x50]
+   c: 910143fd add x29, sp, #0x50
+  10: d10783ff sub sp, sp, #0x1e0
+"""
+        with mock.patch("sys.stderr") as stderr:
+            result = self._run_with_mock("Example.o", "", "", dis)
+        self.assertEqual(result, ({"Example.o": 480}, 0, []))
+        stderr.write.assert_called_once_with(
+            "NOTE: Example.o: _split frame 576 B (96 B STP + 480 B SUB, max_stack and limit use SUB only)\n"
+        )
+
+    def test_split_stack_note_stays_within_one_prologue(self) -> None:
+        dis = """
+0000000000000000 <_boundary>:
+   0: a9be57f6 stp x22, x21, [sp, #-32]!
+   4: d10783ff sub sp, sp, #480
+0000000000000008 <_saveOnly>:
+   8: a9ba57f6 stp x22, x21, [sp, #-96]!
+   c: a8c657f6 ldp x22, x21, [sp], #96
+  10: d65f03c0 ret
+0000000000000014 <_subOnly>:
+  14: d10803ff sub sp, sp, #512
+  18: a9057bfd stp x29, x30, [sp, #80]
+"""
+        with mock.patch("sys.stderr") as stderr:
+            result = self._run_with_mock("Example.o", "", "", dis)
+        self.assertEqual(result, ({"Example.o": 512}, 0, []))
+        stderr.write.assert_not_called()
 
     def test_blocks_non_isv_mmio_writeback_and_pair(self) -> None:
         dis = """
