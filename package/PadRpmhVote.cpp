@@ -264,14 +264,15 @@ extern "C" bool opd2404_rpmh_send(unsigned client, const uint32_t *addrs, const 
     PadPlatformGuard guard(PadPlatformResource::Rpmh);
     if (!guard) { __atomic_fetch_add(&gSendStats[1], 1u, __ATOMIC_RELAXED); return false; }
 
-    uint32_t merged[4] = {};
-    for (unsigned i = 0; i < count; ++i)
-        merged[i] = opd2404_rpmh_merge_write(client, addrs[i], vals[i]);
-
+    // A busy TCS must not leave rejected client votes in the merge table.
     if (rd32(rsc, own + layout.status) != 1u) {
         __atomic_fetch_add(&gSendStats[2], 1u, __ATOMIC_RELAXED);
         return false;
     }
+
+    uint32_t merged[4] = {};
+    for (unsigned i = 0; i < count; ++i)
+        merged[i] = opd2404_rpmh_merge_write(client, addrs[i], vals[i]);
 
     QcomRpmhWrite ops[32];
     unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addrs, merged, count, ops, 32u);
