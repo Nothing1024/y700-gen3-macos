@@ -115,6 +115,7 @@ extern unsigned tb321fu_touch_gesture_report(char *out, size_t cap) __attribute_
 // Adreno 750v2 GPU & Metal
 extern volatile uint32_t tb321fu_gpu_stage __attribute__((weak_import));
 extern volatile uint32_t tb321fu_gpu_prereq_mask __attribute__((weak_import));
+extern volatile uint64_t nt01_hw_split_gpu[6] __attribute__((weak_import));
 uint32_t native_adreno_publish_stats(uint32_t *closed) __attribute__((weak_import));
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 
@@ -347,6 +348,24 @@ sysctl_tb321fu_perf SYSCTL_HANDLER_ARGS
 			used += fn(buf + used, sizeof(buf) - used);
 		}
 	}
+	// Append complete rows only, including the final NUL in fixed-size readers' budgets.
+	const size_t limit = req->oldptr && req->oldlen < sizeof(buf) ? req->oldlen : sizeof(buf);
+	// Completed CPU copies. cpu_fb counts direct-slot fallthroughs.
+	if (&native_legacy_formats && used < limit) {
+		const int n = snprintf(buf + used, limit - used,
+		    "TB321FU dpu-copy: cpu8=%u cpu_half=%u\n",
+		    native_legacy_formats[8], native_legacy_formats[9]);
+		if (n > 0 && static_cast<size_t>(n) < limit - used) used += static_cast<size_t>(n);
+	}
+	// Timed successful retirements with a registered server VM. Other VMs exclude ASID 0.
+	if (nt01_hw_split_gpu && used < limit) {
+		const int n = snprintf(buf + used, limit - used,
+		    "TB321FU adreno-timed: server_vm=%llu other_vm=%llu\n",
+		    (unsigned long long)__atomic_load_n(&nt01_hw_split_gpu[0], __ATOMIC_RELAXED),
+		    (unsigned long long)__atomic_load_n(&nt01_hw_split_gpu[3], __ATOMIC_RELAXED));
+		if (n > 0 && static_cast<size_t>(n) < limit - used) used += static_cast<size_t>(n);
+	}
+	if (used < limit) buf[used] = '\0'; // Discard any partial last row.
 	return SYSCTL_OUT(req, buf, used + 1u);
 }
 
